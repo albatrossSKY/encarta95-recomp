@@ -115,6 +115,7 @@ void EncartaDatabase::close() {
     }
 #endif
     private_font_handles_.clear();
+    private_fonts_.clear();
     block_cache_.clear();
     block_cache_map_.clear();
     articles_.clear();
@@ -208,6 +209,14 @@ void EncartaDatabase::load_private_ttf_fonts() {
             DWORD installed = 0;
             HANDLE h = AddFontMemResourceEx(ttf.data(), static_cast<DWORD>(ttf.size()), nullptr, &installed);
             if (h) private_font_handles_.push_back(h);
+        }
+    }
+#else
+    // No system registration: keep the images for the UI's own text engine
+    for (const char* path : {"AAMSSTP/FONTS/MSREF1.TT_", "AAMSSTP/FONTS/MSREF2.TT_"}) {
+        std::vector<uint8_t> raw, ttf;
+        if (fs_.read_file(path, raw) && KwajDecompressor::decompress_if_needed(raw.data(), raw.size(), ttf)) {
+            private_fonts_.push_back(std::move(ttf));
         }
     }
 #endif

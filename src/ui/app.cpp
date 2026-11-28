@@ -343,6 +343,9 @@ bool EncartaApp::open_database(const std::filesystem::path& path) {
     lightbox_open_ = false;
 
     if (!db_.open(path)) return false;
+    if (host_) {
+        for (const auto& font : db_.private_fonts()) host_->text().add_font(font);
+    }
 
     // Load authentic UI WAV sound effects from ENCART95.EXE
     db_.load_ui_wave(32762, ui_click_wav_);
@@ -3920,7 +3923,7 @@ void EncartaApp::render_mindmaze_view(Canvas* rt, float x, float y, float w, flo
         draw_rounded_box(rt, fbox, 10.0f, rgba(0x101621), rgba(0x2A384D), 1.0f);
 
         wchar_t sline[160];
-        std::swprintf(sline, 160, L"Rank: %s   \u00B7   Score: %d / 20,000   \u00B7   Floor %d of 3   \u00B7   Area: %s",
+        std::swprintf(sline, 160, L"Rank: %ls   \u00B7   Score: %d / 20,000   \u00B7   Floor %d of 3   \u00B7   Area: %ls",
                       utf8_to_wide(aw.rank_title).c_str(), mm_score_, mm_floor_level_,
                       utf8_to_wide(MindMazeEngine::category_name(mm_cat_filter_)).c_str());
         draw_text(rt, sline, fmt_ui_bold_.get(), RectF(fbox.left + 18, fbox.top + 14, fbox.right - 240, fbox.top + 36), rgba(0xFAF7F0));
@@ -4068,7 +4071,7 @@ void EncartaApp::render_mindmaze_view(Canvas* rt, float x, float y, float w, flo
     draw_text(rt, fl_lbl, fmt_center_.get(), fl_pill, rgba(0x11151C));
 
     wchar_t sc_lbl[128];
-    std::swprintf(sc_lbl, 128, L"Score: %d / 20,000   \u00B7   %s", mm_score_, utf8_to_wide(cur_aw.rank_title).c_str());
+    std::swprintf(sc_lbl, 128, L"Score: %d / 20,000   \u00B7   %ls", mm_score_, utf8_to_wide(cur_aw.rank_title).c_str());
     draw_text(rt, sc_lbl, fmt_ui_bold_.get(), RectF(fl_pill.right + 14, top_bar.top + 6, top_bar.left + 440, top_bar.bottom - 6), rgba(0xFAF7F0));
 
     // Matches Flame Pips Indicator (10 matches!)
@@ -4501,7 +4504,7 @@ void EncartaApp::render_anatomy_view(Canvas* rt, float x, float y, float w, floa
         draw_text(rt, EncartaDatabase::cp1252_to_wide(systems[i].name), fmt_ui_bold_.get(),
                   RectF(sr.left + 18, sr.top + 6, sr.right - 10, sr.top + 26), theme_.text_primary);
         wchar_t sub[48];
-        std::swprintf(sub, 48, L"%zu interactive close-up%s", systems[i].plates.size(), systems[i].plates.size() == 1 ? L"" : L"s");
+        std::swprintf(sub, 48, L"%zu interactive close-up%ls", systems[i].plates.size(), systems[i].plates.size() == 1 ? L"" : L"s");
         draw_text(rt, sub, fmt_ui_small_.get(), RectF(sr.left + 18, sr.top + 26, sr.right - 10, sr.bottom - 4), theme_.text_secondary);
         add_hit(collect_hits, sr, sid, [this, i]() {
             play_ui_click();
@@ -4702,7 +4705,7 @@ void EncartaApp::render_anatomy_view(Canvas* rt, float x, float y, float w, floa
             draw_rounded_box(rt, pr, 6.0f, sel ? theme_.sidebar_active : (is_hovered(pid) ? theme_.page_bg : rgba(0, 0)),
                              sel ? theme_.accent_teal : rgba(0, 0), 1.0f);
             wchar_t lbl[160];
-            std::swprintf(lbl, 160, L"%zu.  %s", i + 1, EncartaDatabase::cp1252_to_wide(sys.plates[i].title).c_str());
+            std::swprintf(lbl, 160, L"%zu.  %ls", i + 1, EncartaDatabase::cp1252_to_wide(sys.plates[i].title).c_str());
             draw_text(rt, lbl, sel ? fmt_ui_bold_.get() : fmt_ui_.get(),
                       RectF(pr.left + 8, pr.top, pr.right - 8, pr.bottom),
                       sel ? rgba(0xFFFFFF) : theme_.text_primary);
@@ -4860,7 +4863,7 @@ void EncartaApp::render_highlights_view(Canvas* rt, float x, float y, float w, f
     float fy = card.bottom - footer_h + 8.0f;
     rt->draw_line(PointF(card.left + 18, fy - 4), PointF(card.right - 18, fy - 4), theme_.border, 1.0f);
     wchar_t ctr[64];
-    std::swprintf(ctr, 64, L"%s  \u00B7  Slide %zu of %zu  (%s)",
+    std::swprintf(ctr, 64, L"%ls  \u00B7  Slide %zu of %zu  (%ls)",
                   utf8_to_wide(slide.category).c_str(), hilite_selected_pos_ + 1, hilite_indices_.size(),
                   utf8_to_wide(slide.stream_name).c_str());
     draw_text(rt, ctr, fmt_ui_small_.get(), RectF(card.left + 22, fy, card.right - 180, fy + 18), theme_.accent_teal);
@@ -5018,7 +5021,7 @@ void EncartaApp::render_motion_player(Canvas* rt, float w, float h, bool collect
 
     // Timecode & Frame Counter
     wchar_t tc[96];
-    std::swprintf(tc, 96, L"%s / %s  \u00B7  %zu/%zu (%.0ffps)",
+    std::swprintf(tc, 96, L"%ls / %ls  \u00B7  %zu/%zu (%.0ffps)",
                   format_mmss(motion_elapsed_sec_).c_str(), format_mmss(dur).c_str(),
                   motion_frame_idx_ + 1, total_frames, fps);
     draw_text(rt, tc, fmt_ui_small_.get(), RectF(sc_r + 12, ty + 2, modal.right - 20, ty + 32), rgba(0xCBD5E1));

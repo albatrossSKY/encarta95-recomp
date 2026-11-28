@@ -70,7 +70,7 @@ target_link_libraries(encarta95_core PUBLIC
 
 endif()
 
-# Native Windows 11 GUI application (Windows only for now)
+# GUI application: Direct2D on Windows, SDL3 + Blend2D on Linux and macOS
 if(WIN32)
 add_executable(encarta95 WIN32
     src/main.cpp
@@ -95,6 +95,23 @@ target_link_libraries(encarta95 PRIVATE
 if(MINGW)
     target_link_options(encarta95 PRIVATE -municode)  # entry point is wWinMain
 endif()
+else()
+    add_library(encarta95_gfx STATIC
+        src/gfx/blend2d/text_engine.cpp
+        src/gfx/blend2d/blend2d_canvas.cpp
+    )
+    target_link_libraries(encarta95_gfx PUBLIC encarta95_core blend2d::blend2d PRIVATE hb_amalgam)
+    target_include_directories(encarta95_gfx SYSTEM PRIVATE ${stb_SOURCE_DIR})
+
+    add_executable(encarta95
+        src/main_posix.cpp
+        src/ui/app.cpp
+        src/ui/m5_views.cpp
+        src/platform/sdl/sdl_host.cpp
+    )
+    target_link_libraries(encarta95 PRIVATE encarta95_gfx SDL3::SDL3)
+    # The app loads fonts from fonts/ beside the executable
+    set_target_properties(encarta95 PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
 endif()
 
 # Headless verification & codec test suite
@@ -116,4 +133,9 @@ if(BUILD_TESTING)
     add_executable(encarta95_unit_test tests/test_unit.cpp)
     target_link_libraries(encarta95_unit_test PRIVATE encarta95_core)
     add_test(NAME unit COMMAND encarta95_unit_test)
+    if(NOT WIN32)
+        add_executable(encarta95_text_test tests/test_text.cpp)
+        target_link_libraries(encarta95_text_test PRIVATE encarta95_gfx)
+        add_test(NAME text COMMAND encarta95_text_test ${ENCARTA95_FONT_DIR})
+    endif()
 endif()

@@ -110,6 +110,8 @@ struct TextFormatDesc {
 class TextSystem {
 public:
     virtual ~TextSystem() = default;
+    // Makes a font available by its family name (the disc's MSREF fonts).
+    virtual void add_font(const std::vector<uint8_t>& /*truetype*/) {}
     virtual TextFormatPtr create_format(const TextFormatDesc& desc) = 0;
     virtual TextLayoutPtr create_layout(const std::wstring& text, const TextFormat& format,
                                         float max_width, float max_height) = 0;

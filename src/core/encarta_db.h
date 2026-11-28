@@ -231,6 +231,8 @@ public:
     // Full article loading
     bool load_article(uint32_t topic_id, ArticleContent& out) const;
     const std::vector<MvFontDesc>& fonts() const { return fonts_; }
+    // MSREF1/MSREF2 TrueType images (empty on Windows, where they are registered with GDI)
+    const std::vector<std::vector<uint8_t>>& private_fonts() const { return private_fonts_; }
 
     // Media Gallery browsing & decoding
     const std::vector<GalleryEntry>& gallery_entries() const { return gallery_; }
@@ -343,6 +345,7 @@ private:
 
     // Private font handles registered via AddFontMemResourceEx
     std::vector<void*> private_font_handles_;
+    std::vector<std::vector<uint8_t>> private_fonts_;
 
     // Small LRU cache for decompressed |TOPIC blocks
     struct CachedBlock {

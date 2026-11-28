@@ -778,7 +778,7 @@ void EncartaApp::render_interactivities_view(Canvas* rt, float x, float y, float
         draw_rounded_box(rt, tbox, 8.0f, rgba(0x0E141E), rgba(0x2D3C53), 1.0f);
         wchar_t tbuf[256];
         std::swprintf(tbuf, 256,
-                      L"Distance:   %.1f units\nSpeed:      %.2f  (Escape: %.2f)\nOrbit Type: %s\nStatus:     %s",
+                      L"Distance:   %.1f units\nSpeed:      %.2f  (Escape: %.2f)\nOrbit Type: %ls\nStatus:     %ls",
                       r, v, v_esc, energy >= 0.0 ? L"Hyperbolic (Open)" : L"Elliptical (Bound)",
                       orb_status_ == 1 ? L"Collision" : (orb_status_ == 2 ? L"Escaped" : L"Stable Motion"));
         draw_text(rt, tbuf, fmt_caption_.get(), RectF(tbox.left + 12, tbox.top + 8, tbox.right - 10, tbox.bottom - 6), rgba(0xD8E3F2));
@@ -1435,7 +1435,7 @@ void EncartaApp::render_interactivities_view(Canvas* rt, float x, float y, float
             float fy = ch.bottom + 10.0f;
             const auto& last = ra.points.back();
             wchar_t fbuf[220];
-            std::swprintf(fbuf, 220, L"[A] %s (%u Census):  Total %u,000  \u00B7  Urban %u,000  \u00B7  Rural %u,000  \u00B7  Male %u,000 / Female %u,000\nTip: Hold Shift + Click any region on the left to compare [B] side-by-side!",
+            std::swprintf(fbuf, 220, L"[A] %ls (%u Census):  Total %u,000  \u00B7  Urban %u,000  \u00B7  Rural %u,000  \u00B7  Male %u,000 / Female %u,000\nTip: Hold Shift + Click any region on the left to compare [B] side-by-side!",
                           u8_to_w(ra.name).c_str(), last.year, last.total_k, last.urban_k, last.rural_k, last.male_k, last.female_k);
             draw_text(rt, fbuf, fmt_caption_.get(), RectF(rx, fy, rx + rw, rcard.bottom - 10), rgba(0xC5D2E4));
         } else {
@@ -1455,7 +1455,7 @@ void EncartaApp::render_interactivities_view(Canvas* rt, float x, float y, float
 
                 auto temp_bar = [&](const wchar_t* lbl, int lo, int hi, Color col) {
                     wchar_t lb[64];
-                    std::swprintf(lb, 64, L"%s:  %d\u00B0 to %d\u00B0%s", lbl, lo, hi, popclim_metric_ ? L"C" : L"F");
+                    std::swprintf(lb, 64, L"%ls:  %d\u00B0 to %d\u00B0%ls", lbl, lo, hi, popclim_metric_ ? L"C" : L"F");
                     draw_text(rt, lb, fmt_ui_.get(), RectF(cx0, cy0, cx0 + cw0, cy0 + 20), rgba(0xDCE5F2));
                     cy0 += 22.0f;
                     RectF tr = RectF(cx0, cy0, cx0 + cw0, cy0 + 14);
@@ -1471,7 +1471,7 @@ void EncartaApp::render_interactivities_view(Canvas* rt, float x, float y, float
 
                 wchar_t stats[260];
                 std::swprintf(stats, 260,
-                              L"Annual Mean Temp:    %d\u00B0%s\nAnnual Precipitation: %d %s\nAnnual Snowfall:      %d %s\nPrecipitation Days:   %d days/yr\nRelative Humidity:    %d%% AM  /  %d%% PM",
+                              L"Annual Mean Temp:    %d\u00B0%ls\nAnnual Precipitation: %d %ls\nAnnual Snowfall:      %d %ls\nPrecipitation Days:   %d days/yr\nRelative Humidity:    %d%% AM  /  %d%% PM",
                               popclim_metric_ ? ct.ann_mean_c : ct.ann_mean_f, popclim_metric_ ? L"C" : L"F",
                               popclim_metric_ ? ct.precip_mm : ct.precip_in,   popclim_metric_ ? L"mm" : L"in",
                               popclim_metric_ ? ct.snow_cm : ct.snow_in,       popclim_metric_ ? L"cm" : L"in",
@@ -1599,7 +1599,7 @@ void EncartaApp::render_interactivities_view(Canvas* rt, float x, float y, float
             if (m.food_idx >= foods.size()) continue;
             const auto& f = foods[m.food_idx];
             wchar_t ml[140];
-            std::swprintf(ml, 140, L"%.1fx  %s  (%.0f kcal)", m.servings, EncartaDatabase::cp1252_to_wide(f.name).c_str(), f.n[1] * m.servings);
+            std::swprintf(ml, 140, L"%.1fx  %ls  (%.0f kcal)", m.servings, EncartaDatabase::cp1252_to_wide(f.name).c_str(), f.n[1] * m.servings);
             draw_text(rt, ml, fmt_ui_small_.get(), RectF(rx + 10, my, rx + rw - 36, my + 20), rgba(0xDCE5F2));
             RectF rm = RectF(rx + rw - 28, my + 1, rx + rw - 8, my + 19);
             draw_rounded_box(rt, rm, 4.0f, rgba(0x253042));
@@ -1629,7 +1629,7 @@ void EncartaApp::render_interactivities_view(Canvas* rt, float x, float y, float
             bool is_limit = (k == 3 || k == 4 || k == 6 || k == 23);
             Color bcol = (is_limit && pct > 1.0f) ? rgba(0xEF4444) : (pct >= 0.85f ? rgba(0x22C55E) : (pct >= 0.45f ? theme_.accent_teal : theme_.accent_gold));
             wchar_t lbl[96];
-            std::swprintf(lbl, 96, L"%s: %.0f / %.0f %s (%.0f%%)", u8_to_w(nnames[k]).c_str(), tot[k], rda[k], u8_to_w(nunits[k]).c_str(), pct * 100.0f);
+            std::swprintf(lbl, 96, L"%ls: %.0f / %.0f %ls (%.0f%%)", u8_to_w(nnames[k]).c_str(), tot[k], rda[k], u8_to_w(nunits[k]).c_str(), pct * 100.0f);
             draw_text(rt, lbl, fmt_ui_small_.get(), RectF(bx, by, bx + cw2, by + 16), rgba(0xDCE5F2));
             RectF trk = RectF(bx, by + 18, bx + cw2, by + 28);
             draw_rounded_box(rt, trk, 5.0f, rgba(0x1B2433));

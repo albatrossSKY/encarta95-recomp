@@ -51,3 +51,27 @@ FetchContent_Declare(tinysoundfont
     SOURCE_SUBDIR do-not-build
 )
 FetchContent_MakeAvailable(tinysoundfont)
+
+# Blend2D: CPU 2D rasterizer. JIT is off so macOS needs no extra entitlements.
+set(BLEND2D_STATIC ON)
+set(BLEND2D_NO_JIT ON)
+FetchContent_Declare(blend2d
+    URL https://github.com/blend2d/blend2d/archive/58ca9460b4138af6e793184682e9324e0a8053b2.tar.gz
+    URL_HASH SHA256=b7887f581dc1340ce4c7198a4ccc96c79fd832fe099367db065c3b9ff5dfffd8
+    EXCLUDE_FROM_ALL
+)
+FetchContent_MakeAvailable(blend2d)
+
+# HarfBuzz: text shaping, built from its single-file amalgamation.
+FetchContent_Declare(harfbuzz
+    URL https://github.com/harfbuzz/harfbuzz/releases/download/15.2.0/harfbuzz-15.2.0.tar.xz
+    URL_HASH SHA256=e2ec49090744383cdbe7df808c1cedaafba06a97be8dc4211fe546ba585f12cb
+    SOURCE_SUBDIR do-not-build
+)
+FetchContent_MakeAvailable(harfbuzz)
+add_library(hb_amalgam STATIC ${harfbuzz_SOURCE_DIR}/src/harfbuzz.cc)
+target_include_directories(hb_amalgam SYSTEM PUBLIC ${harfbuzz_SOURCE_DIR}/src)
+target_compile_definitions(hb_amalgam PRIVATE HAVE_PTHREAD)
+target_compile_options(hb_amalgam PRIVATE -w -fno-exceptions -fno-rtti)
+
+include(cmake/Fonts.cmake)
