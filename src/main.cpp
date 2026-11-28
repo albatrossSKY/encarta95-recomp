@@ -1,4 +1,4 @@
-#include "ui/d2d_app.h"
+#include "ui/app.h"
 
 #include <windows.h>
 #include <shellapi.h>

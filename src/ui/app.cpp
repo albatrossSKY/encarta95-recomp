@@ -1,4 +1,4 @@
-#include "ui/d2d_app.h"
+#include "ui/app.h"
 
 #include <commdlg.h>
 #include <dwmapi.h>

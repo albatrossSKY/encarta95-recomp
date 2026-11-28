@@ -74,8 +74,8 @@ endif()
 if(WIN32)
 add_executable(encarta95 WIN32
     src/main.cpp
-    src/ui/d2d_app.cpp
-    src/ui/d2d_m5_views.cpp
+    src/ui/app.cpp
+    src/ui/m5_views.cpp
 )
 
 target_link_libraries(encarta95 PRIVATE
