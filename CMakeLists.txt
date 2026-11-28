@@ -1,5 +1,13 @@
-cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required(VERSION 3.20...3.28)
 project(encarta95_recomp LANGUAGES CXX)
+
+# The Linux/macOS dependencies need a C compiler and a newer CMake
+if(NOT WIN32)
+    if(CMAKE_VERSION VERSION_LESS 3.28)
+        message(FATAL_ERROR "CMake 3.28 or newer is required to build on this platform")
+    endif()
+    enable_language(C)
+endif()
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -10,9 +18,13 @@ if(MSVC)
     add_compile_definitions(_CRT_SECURE_NO_WARNINGS NOMINMAX UNICODE _UNICODE WIN32_LEAN_AND_MEAN)
 endif()
 
+include(cmake/Dependencies.cmake)
+include(CTest)
+
 # Core engine library (ISO, KWAJ, M12, NE resources, Encarta DB, Media Decoders, Win16 POEM Fractal VM, Audio)
 add_library(encarta95_core STATIC
     src/core/iso_fs.cpp
+    src/core/text_codec.cpp
     src/core/kwaj.cpp
     src/core/m12_archive.cpp
     src/core/ne_resources.cpp
@@ -34,6 +46,21 @@ target_include_directories(encarta95_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 
+find_package(Threads REQUIRED)
+target_link_libraries(encarta95_core PUBLIC Threads::Threads)
+
+# x87 emulation must give the same results on every CPU: never fuse multiply-add
+if(NOT MSVC)
+    set_source_files_properties(src/recomp/win16_vm.cpp src/recomp/poem_fif.cpp
+        PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
+endif()
+
+if(NOT WIN32)
+    target_sources(encarta95_core PRIVATE src/audio/audio_sdl.cpp src/audio/tsf_impl.cpp)
+    target_include_directories(encarta95_core SYSTEM PRIVATE ${tinysoundfont_SOURCE_DIR})
+    target_link_libraries(encarta95_core PRIVATE SDL3::SDL3 gsm610)
+else()
+target_sources(encarta95_core PRIVATE src/audio/audio_win32.cpp)
 target_link_libraries(encarta95_core PUBLIC
     winmm
     msacm32
@@ -41,7 +68,10 @@ target_link_libraries(encarta95_core PUBLIC
     user32
 )
 
-# Native Windows 11 GUI application
+endif()
+
+# Native Windows 11 GUI application (Windows only for now)
+if(WIN32)
 add_executable(encarta95 WIN32
     src/main.cpp
     src/ui/d2d_app.cpp
@@ -60,6 +90,10 @@ target_link_libraries(encarta95 PRIVATE
     shell32
     uuid
 )
+if(MINGW)
+    target_link_options(encarta95 PRIVATE -municode)  # entry point is wWinMain
+endif()
+endif()
 
 # Headless verification & codec test suite
 add_executable(encarta95_test
@@ -68,7 +102,16 @@ add_executable(encarta95_test
 
 target_link_libraries(encarta95_test PRIVATE
     encarta95_core
-    windowscodecs
-    ole32
-    uuid
 )
+if(WIN32)
+    target_link_libraries(encarta95_test PRIVATE windowscodecs ole32 uuid)
+else()
+    target_include_directories(encarta95_test SYSTEM PRIVATE ${stb_SOURCE_DIR})
+endif()
+
+# Disc-free tests, safe to run in CI
+if(BUILD_TESTING)
+    add_executable(encarta95_unit_test tests/test_unit.cpp)
+    target_link_libraries(encarta95_unit_test PRIVATE encarta95_core)
+    add_test(NAME unit COMMAND encarta95_unit_test)
+endif()
