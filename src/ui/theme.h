@@ -1,12 +1,15 @@
 #pragma once
 
-#include <d2d1.h>
+#include "gfx/canvas.h"
+
 #include <cstdint>
 
 namespace encarta::ui {
 
-inline D2D1_COLOR_F rgba(uint32_t hex, float a = 1.0f) {
-    return D2D1::ColorF(
+using gfx::Color;
+
+inline Color rgba(uint32_t hex, float a = 1.0f) {
+    return Color(
         ((hex >> 16) & 0xFF) / 255.0f,
         ((hex >> 8) & 0xFF) / 255.0f,
         (hex & 0xFF) / 255.0f,
@@ -16,30 +19,30 @@ inline D2D1_COLOR_F rgba(uint32_t hex, float a = 1.0f) {
 
 struct ThemePalette {
     // Shell chrome (Modernized 1995 Encarta obsidian & brass/teal heritage)
-    D2D1_COLOR_F chrome_bg;
-    D2D1_COLOR_F chrome_elevated;
-    D2D1_COLOR_F sidebar_bg;
-    D2D1_COLOR_F sidebar_hover;
-    D2D1_COLOR_F sidebar_active;
-    D2D1_COLOR_F border;
-    D2D1_COLOR_F chrome_text;
-    D2D1_COLOR_F chrome_muted;
+    Color chrome_bg;
+    Color chrome_elevated;
+    Color sidebar_bg;
+    Color sidebar_hover;
+    Color sidebar_active;
+    Color border;
+    Color chrome_text;
+    Color chrome_muted;
 
     // Signature Encarta 95 accents
-    D2D1_COLOR_F accent_teal;
-    D2D1_COLOR_F accent_teal_hover;
-    D2D1_COLOR_F accent_gold;
-    D2D1_COLOR_F accent_crimson;
+    Color accent_teal;
+    Color accent_teal_hover;
+    Color accent_gold;
+    Color accent_crimson;
 
     // Reading stage (Parchment Light or Obsidian Dark)
-    D2D1_COLOR_F page_bg;
-    D2D1_COLOR_F card_bg;
-    D2D1_COLOR_F card_border;
-    D2D1_COLOR_F text_primary;
-    D2D1_COLOR_F text_secondary;
-    D2D1_COLOR_F text_heading;
-    D2D1_COLOR_F text_link;
-    D2D1_COLOR_F text_link_hover;
+    Color page_bg;
+    Color card_bg;
+    Color card_border;
+    Color text_primary;
+    Color text_secondary;
+    Color text_heading;
+    Color text_link;
+    Color text_link_hover;
     float watermark_opacity;
 };
 
@@ -86,7 +89,7 @@ inline ThemePalette make_theme(bool dark_reading) {
 }
 
 // Category accent colors for the 9 Encarta 95 subject areas
-inline D2D1_COLOR_F category_color(int cat_num) {
+inline Color category_color(int cat_num) {
     switch (cat_num) {
         case 1: return rgba(0x3B82F6); // Physical Science & Technology (Sapphire)
         case 2: return rgba(0x22C55E); // Life Science (Emerald)

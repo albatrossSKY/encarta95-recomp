@@ -50,7 +50,8 @@ public:
     // Decodes WinHelp / MV2 Segmented Hypergraphics (.SHG) bitmap + clickable hotspot regions.
     static bool decode_shg(const uint8_t* data, size_t size, ImageBGRA& out_img, std::vector<ShgHotspot>& out_hotspots);
 
-    // Decodes RIFF WAVE (PCM 8/16-bit, Microsoft ADPCM 0x0002, IMA ADPCM 0x0011).
+    // Decodes RIFF WAVE (PCM 8/16-bit, Microsoft ADPCM 0x0002, IMA ADPCM 0x0011,
+    // GSM 6.10 0x0031).
     static bool decode_wav(const uint8_t* data, size_t size, DecodedAudio& out);
     static bool decode_wav(const std::vector<uint8_t>& buf, DecodedAudio& out) {
         return decode_wav(buf.data(), buf.size(), out);

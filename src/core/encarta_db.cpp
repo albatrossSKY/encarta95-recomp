@@ -1,7 +1,10 @@
 #include "core/encarta_db.h"
 #include "core/kwaj.h"
+#include "core/text_codec.h"
 
+#ifdef _WIN32
 #include <windows.h>
+#endif
 
 #include <algorithm>
 #include <cctype>
@@ -93,12 +96,7 @@ EncartaDatabase::~EncartaDatabase() {
 }
 
 std::wstring EncartaDatabase::cp1252_to_wide(const std::string& s) {
-    if (s.empty()) return {};
-    int needed = MultiByteToWideChar(1252, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-    if (needed <= 0) return {};
-    std::wstring out(needed, L'\0');
-    MultiByteToWideChar(1252, 0, s.data(), static_cast<int>(s.size()), out.data(), needed);
-    return out;
+    return encarta::cp1252_to_wide(s);
 }
 
 std::string EncartaDatabase::to_lower_ascii(const std::string& s) {
@@ -111,10 +109,13 @@ std::string EncartaDatabase::to_lower_ascii(const std::string& s) {
 }
 
 void EncartaDatabase::close() {
+#ifdef _WIN32
     for (void* h : private_font_handles_) {
         if (h) RemoveFontMemResourceEx(static_cast<HANDLE>(h));
     }
+#endif
     private_font_handles_.clear();
+    private_fonts_.clear();
     block_cache_.clear();
     block_cache_map_.clear();
     articles_.clear();
@@ -201,6 +202,7 @@ bool EncartaDatabase::open(const std::filesystem::path& iso_or_dir) {
 }
 
 void EncartaDatabase::load_private_ttf_fonts() {
+#ifdef _WIN32
     for (const char* path : {"AAMSSTP/FONTS/MSREF1.TT_", "AAMSSTP/FONTS/MSREF2.TT_"}) {
         std::vector<uint8_t> raw, ttf;
         if (fs_.read_file(path, raw) && KwajDecompressor::decompress_if_needed(raw.data(), raw.size(), ttf)) {
@@ -209,6 +211,15 @@ void EncartaDatabase::load_private_ttf_fonts() {
             if (h) private_font_handles_.push_back(h);
         }
     }
+#else
+    // No system registration: keep the images for the UI's own text engine
+    for (const char* path : {"AAMSSTP/FONTS/MSREF1.TT_", "AAMSSTP/FONTS/MSREF2.TT_"}) {
+        std::vector<uint8_t> raw, ttf;
+        if (fs_.read_file(path, raw) && KwajDecompressor::decompress_if_needed(raw.data(), raw.size(), ttf)) {
+            private_fonts_.push_back(std::move(ttf));
+        }
+    }
+#endif
 }
 
 bool EncartaDatabase::load_fonts() {

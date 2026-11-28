@@ -1,7 +1,8 @@
-#include "ui/d2d_app.h"
+#include "ui/app.h"
 
 #include <windows.h>
 #include <shellapi.h>
+#include <objbase.h>
 
 #include <filesystem>
 #include <string>
@@ -104,7 +105,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR, int) {
     int rc = 0;
     {
         encarta::ui::EncartaApp app;
-        if (app.init(hinst, opts)) {
+        if (app.init(opts)) {
             rc = app.run();
         } else {
             rc = 1;

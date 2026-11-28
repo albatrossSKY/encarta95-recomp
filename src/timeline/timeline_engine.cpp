@@ -1,4 +1,5 @@
 #include "timeline/timeline_engine.h"
+#include "core/text_codec.h"
 
 #include <algorithm>
 #include <cctype>
@@ -7,11 +8,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <unordered_set>
-
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
 
 namespace encarta {
 
@@ -79,15 +75,6 @@ std::string normalize_key(const std::string& s) {
         }
     }
     return out;
-}
-
-std::wstring cp1252_to_wide(const std::string& s) {
-    if (s.empty()) return {};
-    int needed = MultiByteToWideChar(1252, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-    if (needed <= 0) return {};
-    std::wstring w(static_cast<size_t>(needed), L'\0');
-    MultiByteToWideChar(1252, 0, s.data(), static_cast<int>(s.size()), w.data(), needed);
-    return w;
 }
 
 std::string wide_to_ascii_trim(const std::wstring& w) {

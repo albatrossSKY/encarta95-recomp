@@ -2,10 +2,14 @@
 #include "core/kwaj.h"
 #include "core/m12_archive.h"
 
+#ifdef _WIN32
 #include <windows.h>
 #include <mmsystem.h>
 #include <mmreg.h>
 #include <msacm.h>
+#else
+#include <gsm.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -608,6 +612,32 @@ bool MediaDecoders::decode_wav(const uint8_t* data, size_t size, DecodedAudio& o
         return !out.samples.empty();
     }
 
+#ifndef _WIN32
+    if (format_tag == 0x0031 /* GSM 6.10, WAV49 framing: Atlas place pronunciations */) {
+        constexpr size_t kBlockBytes = 65;    // two frames packed into 32.5 bytes each
+        constexpr size_t kFrameSamples = 160;
+        if (channels != 1 || dat_len < kBlockBytes) return false;
+
+        gsm state = gsm_create();
+        if (!state) return false;
+        int wav49 = 1;
+        gsm_option(state, GSM_OPT_WAV49, &wav49);
+
+        size_t num_blocks = dat_len / kBlockBytes;
+        out.samples.resize(num_blocks * kFrameSamples * 2);
+        bool ok = true;
+        for (size_t b = 0; b < num_blocks && ok; ++b) {
+            gsm_byte blk[kBlockBytes];
+            std::memcpy(blk, dat_ptr + b * kBlockBytes, kBlockBytes);
+            gsm_signal* dst = out.samples.data() + b * kFrameSamples * 2;
+            // The first call consumes 33 bytes, the second the remaining 32.
+            ok = gsm_decode(state, blk, dst) == 0 && gsm_decode(state, blk + 33, dst + kFrameSamples) == 0;
+        }
+        gsm_destroy(state);
+        if (!ok) out.samples.clear();
+        return ok;
+    }
+#else
     // Native Windows 11 ACM fallback (decodes GSM 6.10 0x0031 Atlas place pronunciations cleanly!)
     if (fmt_len >= sizeof(WAVEFORMATEX) && dat_len > 0) {
         std::vector<uint8_t> src_fmt_buf(fmt_ptr, fmt_ptr + fmt_len);
@@ -647,6 +677,7 @@ bool MediaDecoders::decode_wav(const uint8_t* data, size_t size, DecodedAudio& o
             if (!out.samples.empty()) return true;
         }
     }
+#endif
 
     return false;
 }

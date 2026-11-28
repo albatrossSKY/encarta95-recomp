@@ -5,12 +5,19 @@
 #include "media/mmm_player.h"
 #include "recomp/poem_fif.h"
 
+#ifdef _WIN32
 #include <windows.h>
 #include <wincodec.h>
+#else
+#define STB_IMAGE_WRITE_IMPLEMENTATION
+#include <stb_image_write.h>
+#endif
 
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <unordered_set>
 
@@ -18,6 +25,7 @@ using namespace encarta;
 
 namespace {
 
+#ifdef _WIN32
 bool save_bgra_png(const ImageBGRA& img, const std::wstring& path) {
     if (!img.valid()) return false;
     IWICImagingFactory* fac = nullptr;
@@ -51,21 +59,45 @@ bool save_bgra_png(const ImageBGRA& img, const std::wstring& path) {
     return ok;
 }
 
+#else
+bool save_bgra_png(const ImageBGRA& img, const std::wstring& wpath) {
+    const std::filesystem::path path(wpath);
+    if (!img.valid()) return false;
+    std::vector<uint8_t> rgba = img.pixels;
+    for (size_t i = 0; i + 3 < rgba.size(); i += 4) std::swap(rgba[i], rgba[i + 2]);
+    std::ofstream file(path, std::ios::binary);
+    if (!file) return false;
+    auto write = [](void* ctx, void* data, int size) {
+        static_cast<std::ofstream*>(ctx)->write(static_cast<const char*>(data), size);
+    };
+    return stbi_write_png_to_func(write, &file, img.width, img.height, 4, rgba.data(), img.width * 4) != 0 &&
+           file.good();
+}
+#endif
+
 } // namespace
 
 int main(int argc, char** argv) {
     std::cout << std::unitbuf;
     std::cerr << std::unitbuf;
+#ifdef _WIN32
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+#endif
 
     std::filesystem::path iso_path;
     if (argc > 1 && std::string(argv[1]) != "--stress-media") {
         iso_path = argv[1];
     } else {
+#ifdef _WIN32
         wchar_t env_buf[32768]{};
         DWORD env_len = GetEnvironmentVariableW(L"ENCARTA95_ISO", env_buf, 32768);
         if (env_len > 0 && env_len < 32768) {
             iso_path = env_buf;
+#else
+        const char* env = std::getenv("ENCARTA95_ISO");
+        if (env && *env) {
+            iso_path = env;
+#endif
         } else {
             const std::filesystem::path candidates[] = {
                 "disk01.iso",
@@ -717,6 +749,8 @@ int main(int argc, char** argv) {
     }
 
     std::cout << "=== ALL CORE TESTS PASSED! ===\n";
+#ifdef _WIN32
     CoUninitialize();
+#endif
     return 0;
 }
