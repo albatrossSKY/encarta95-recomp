@@ -1,15 +1,17 @@
 <div align="center">
 
-# Microsoft Encarta '95 — Native Windows 11 C++20 Recomp & Modernized Remaster
+# Microsoft Encarta '95 — Native C++20 Recomp & Modernized Remaster
 
-[![Platform](https://img.shields.io/badge/Platform-Windows%2011%20x64-0078D6?style=for-the-badge&logo=windows11&logoColor=white)](https://github.com/albatrossSKY/encarta95-recomp/releases)
+[![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20%7C%20macOS-0078D6?style=for-the-badge)](https://github.com/albatrossSKY/encarta95-recomp/releases)
 [![Language](https://img.shields.io/badge/C%2B%2B-20-00599C?style=for-the-badge&logo=cplusplus&logoColor=white)](#architecture--reverse-engineering)
-[![Graphics](https://img.shields.io/badge/UI-Direct2D%20%2F%20DirectWrite-14B8A6?style=for-the-badge)](#visual-showcase)
+[![Graphics](https://img.shields.io/badge/UI-Direct2D%20%7C%20SDL3%20%2B%20Blend2D-14B8A6?style=for-the-badge)](#visual-showcase)
 [![License](https://img.shields.io/badge/License-MIT-DFAD52?style=for-the-badge)](LICENSE)
 
-**A native Windows 11 x64 C++20 hybrid recompilation, preservation engine, and High-DPI visual remaster of *Microsoft Encarta '95* (16-bit Windows 3.1 CD-ROM).**
+**A native C++20 hybrid recompilation, preservation engine, and High-DPI visual remaster of *Microsoft Encarta '95* (16-bit Windows 3.1 CD-ROM), for Windows, Linux and macOS.**
 
 Streams **100% of authentic encyclopedia articles, 24-bit fractal photography, Indeo 3.2 video, Director animations, spoken audio, maps, timelines, Castle MindMaze, the American Heritage Dictionary & Roget's II Thesaurus, and all 8 InterActivities** directly from your original `disk01.iso` at runtime — **zero copyrighted disc assets are included in this repository.**
+
+Windows is the original target. The Linux build is new, and the macOS build compiles and passes the disc-free tests but has not yet been run by hand. Screenshots below are from Windows.
 
 <br/>
 
@@ -21,13 +23,13 @@ Streams **100% of authentic encyclopedia articles, 24-bit fractal photography, I
 
 ## Highlights at a Glance
 
-| Subsystem | Original 1995 Disc Data (Streamed Live from `disk01.iso`) | Native Windows 11 Implementation |
+| Subsystem | Original 1995 Disc Data (Streamed Live from `disk01.iso`) | Native Implementation |
 |---|---|---|
 | **Encyclopedia & Pinpointer** | **26,249 articles**, **9 Areas / 93 Categories**, **45,458 `\|CONTEXT` links**, **7,249+ Gallery items** | Direct ISO 9660 VFS + MVFS `.M12` B-Tree/LZ77 engine + instant title/full-text Pinpointer |
 | **POEM Fractal Photography** | **8,939 `.FIF`/`.FSM`** Iterated Systems fractal photos (`POEMWINC.DLL`) | Clean-room C++20 Win16 NE x86-16 + x87 VM executing `POEMWINC.DLL` 1:1 (true 24-bit + **2× native fractal super-res**) |
 | **Video & Animations** | **29/29 Intel Indeo 3.2 `.AVI`** movies + **84/84 MacroMind Director `.MMM`** animations | Pure C++20 Indeo 3.2 YVU9 binary-tree VQ decoder (tables from `IR32.DL_`) + Director `RMMP` compositor |
 | **Interactive Anatomy & 1995 Highlights** | **8 `.SHG`** anatomical systems (**30 `.DIB`** close-ups) + **27 `HILITE.M12`** tour slides | Clickable glowing `.SHG` hotspot maps + carousel with original `enctheme.wav` score |
-| **Interactive World Atlas** | **342 maps** (5 zoom tiers), **11,461 `PLY2`** hotspots, **5,768 places**, **1,516 GSM 6.10** voices | Rotating 3D Globe, breadcrumb zoom, glowing vector overlays, live `msacm32` GSM 6.10 speech |
+| **Interactive World Atlas** | **342 maps** (5 zoom tiers), **11,461 `PLY2`** hotspots, **5,768 places**, **1,516 GSM 6.10** voices | Rotating 3D Globe, breadcrumb zoom, glowing vector overlays, live GSM 6.10 speech (`msacm32` on Windows, libgsm elsewhere) |
 | **Interactive Timeline** | **99 panoramic strips (`15,840×400`)**, **43 eras**, **59 historical empire maps**, **234 essays** | Smooth drag/wheel panoramic mural (15,000,000 BC–AD 2000) with `TimelineJump` article links |
 | **Castle MindMaze** | **9,198 trivia questions**, **72** 1:1 sprite descriptors, **67** monologues, **89 `.DI$`**, **35 `.WAV`**, **`.MID`** | Full 6-phase playable adventure with 1:1 double-wide mask compositor, fog-of-war mini-map & live Encarta clue loop |
 | **Dictionary & Thesaurus** | **American Heritage Dictionary 3rd Ed.** (`REN3O410.DAT`) & **Roget's II Thesaurus** (`RENTF330.DAT`) | 1:1 `REDLLWIN.DLL` executed inside `Win16Vm` with in-memory VFS, Unicode IPA phonetics & clickable synonym chips |
@@ -152,20 +154,23 @@ Microsoft Encarta '95 originally shipped as a 16-bit Windows 3.1 application rel
 
 `encarta95-recomp` solves this via a **hybrid native C++20 recompilation**:
 - **Pure C++20 re-implementations** for every container, codec, game engine, simulation, and UI surface (ISO 9660, MVFS `.M12` B-Trees & LZ77, KWAJ Method 3 decompiled from `ENCART95.EXE` Seg 67, Indeo 3.2 YVU9 VQ decoder, Director `.MMM` player, MS-ADPCM/IMA-ADPCM/GSM 6.10/MIDI audio, NE resource parser, `PLY2` vector maps, Atlas, Timeline, MindMaze, and all 8 InterActivities).
-- **Clean-room Win16 Protected-Mode VM (`Win16Vm`)** (`src/recomp/win16_vm.cpp`) implementing x86-16 protected-mode execution, x87 FPU math, LDT/selector huge-pointer arithmetic (`__AHINCR`), Win16 `KERNEL`/`USER` thunks, and an in-memory Virtual File System — allowing two proprietary 1995 16-bit DLLs loaded straight from `disk01.iso` (`POEMWINC.DLL` for 24-bit fractal reconstruction and `REDLLWIN.DLL` for American Heritage Dictionary & Roget's II Thesaurus lookup) to execute **1:1 natively inside a 64-bit Windows 11 process** with zero emulation overhead or external dependencies.
-- **Per-Monitor DPI v2 Direct2D / DirectWrite UI** with Lanczos-3 + edge-aware unsharp **2× Visual Restoration**, Parchment & Obsidian Dark reading themes, and zero-stall background priority decoding.
+- **Clean-room Win16 Protected-Mode VM (`Win16Vm`)** (`src/recomp/win16_vm.cpp`) implementing x86-16 protected-mode execution, x87 FPU math, LDT/selector huge-pointer arithmetic (`__AHINCR`), Win16 `KERNEL`/`USER` thunks, and an in-memory Virtual File System — allowing two proprietary 1995 16-bit DLLs loaded straight from `disk01.iso` (`POEMWINC.DLL` for 24-bit fractal reconstruction and `REDLLWIN.DLL` for American Heritage Dictionary & Roget's II Thesaurus lookup) to execute **1:1 natively inside a 64-bit process** with zero emulation overhead or external dependencies.
+- **High-DPI UI** (Direct2D / DirectWrite on Windows; SDL3, Blend2D and HarfBuzz on Linux and macOS) with Lanczos-3 + edge-aware unsharp **2× Visual Restoration**, Parchment & Obsidian Dark reading themes, and zero-stall background priority decoding.
 
 ### Repository Layout
 
 ```text
 encarta95-recomp/
-├── CMakeLists.txt                       # Pure Win32/Direct2D/C++20 build (zero external NuGet/vcpkg deps)
+├── CMakeLists.txt                       # C++20 build; Windows needs no third-party libraries
+├── cmake/                               # Pinned Linux/macOS dependencies and fonts
 ├── docs/screenshots/                    # 16 High-DPI Windows 11 v1.0.0 showcase screenshots
 ├── src/
-│   ├── main.cpp                         # Per-Monitor DPI v2 entry point, CLI flags & ISO auto-discovery
+│   ├── main.cpp                         # Windows entry point (Per-Monitor DPI v2), CLI flags & ISO auto-discovery
+│   ├── main_posix.cpp                   # Linux/macOS entry point
 │   ├── core/
 │   │   ├── iso_fs.h / .cpp              # Direct ISO 9660 & folder VFS reader
 │   │   ├── m12_archive.h / .cpp         # MVFS .M12 B-Tree directory walker, 4KB LZ77 & LRU cache
+│   │   ├── text_codec.h / .cpp          # Windows-1252 & UTF-8 conversion
 │   │   ├── kwaj.h / .cpp                # 1:1 KWAJ Method 3 decompressor (LZ + 5 canonical Huffman trees)
 │   │   ├── ne_resources.h / .cpp        # Win16 NE executable/DLL RT_BITMAP, RT_STRING & custom resource reader
 │   │   ├── media_decoders.h / .cpp      # DIB/RLE/SHG/MS-ADPCM/IMA-ADPCM decoders + Lanczos-3 2x restoration
@@ -177,7 +182,9 @@ encarta95-recomp/
 │   │   ├── avi_indeo3.h / .cpp          # Pure C++20 RIFF AVI + Intel Indeo 3.2 YVU9 VQ decoder (IR32.DL_ tables)
 │   │   └── mmm_player.h / .cpp          # Pure C++20 MacroMind Director 3 (.MMM RIFF RMMP) animation engine
 │   ├── audio/
-│   │   └── audio_player.h / .cpp        # WinMM waveOut PCM/WAV + in-memory SMF .MID sequencer (midiOut)
+│   │   ├── audio_player.h / .cpp        # Playback control + in-memory SMF .MID parser
+│   │   ├── audio_win32.cpp              # WinMM waveOut & midiOut output
+│   │   └── audio_sdl.cpp                # SDL3 output + TinySoundFont MIDI (Linux, macOS)
 │   ├── atlas/
 │   │   └── atlas_engine.h / .cpp        # Interactive World Atlas (342 maps, PLY2 hotspots, 5,768 places, GSM 6.10)
 │   ├── timeline/
@@ -188,11 +195,21 @@ encarta95-recomp/
 │   │   └── dictionary_engine.h / .cpp   # 1:1 REDLLWIN.DLL American Heritage Dictionary & Roget's II Thesaurus
 │   ├── interact/
 │   │   └── interactivities_engine.h/.cpp# All 8 Encarta '95 InterActivities (ORBIT..WINTREE)
+│   ├── gfx/
+│   │   ├── canvas.h                     # Platform-neutral 2D drawing & text interfaces
+│   │   ├── d2d/                         # Direct2D / DirectWrite implementation (Windows)
+│   │   └── blend2d/                     # Blend2D + HarfBuzz implementation (Linux, macOS)
+│   ├── platform/
+│   │   ├── host.h                       # Window, input, timers & dialog interface
+│   │   ├── win32/                       # Win32 implementation
+│   │   └── sdl/                         # SDL3 implementation (Linux, macOS)
 │   └── ui/
-│       ├── d2d_app.h / .cpp             # Core Direct2D/DirectWrite application & Milestones 1–4 views
-│       └── d2d_m5_views.cpp             # Milestone 5 Dictionary, Thesaurus & 8 InterActivities Studio views
+│       ├── app.h / .cpp                 # Core application & Milestones 1–4 views
+│       └── m5_views.cpp                 # Milestone 5 Dictionary, Thesaurus & 8 InterActivities Studio views
 └── tests/
-    └── test_core.cpp                    # Comprehensive headless automated verification suite across all 5 milestones
+    ├── test_core.cpp                    # Comprehensive headless automated verification suite across all 5 milestones
+    ├── test_unit.cpp                    # Disc-free unit tests (run in CI)
+    └── test_text.cpp                    # Disc-free text layout tests (Linux, macOS)
 ```
 
 ---
@@ -200,15 +217,15 @@ encarta95-recomp/
 ## Quick Start
 
 ### Requirements
-- **Windows 10 / Windows 11 (x64)**
+- **Windows 10 / Windows 11 (x64)**, **Linux (x86-64)**, or **macOS (Apple silicon)**
 - **Your own original Microsoft Encarta '95 CD-ROM image (`disk01.iso`)** (or an extracted copy of the disc folder).
-  - Place `disk01.iso` next to `encarta95.exe`, set the `ENCARTA95_ISO` environment variable, pass `--iso "path\to\disk01.iso"`, or click **ISO…** in the top-right toolbar to browse for it.
+  - Place `disk01.iso` next to the executable, set the `ENCARTA95_ISO` environment variable, pass `--iso "path\to\disk01.iso"`, or click **ISO…** in the top-right toolbar to browse for it.
 
-### Option A — Download Prebuilt Release
+### Windows, Option A — Download Prebuilt Release
 1. Download `encarta95-recomp-v1.0.0-win64.zip` from the [**Releases**](https://github.com/albatrossSKY/encarta95-recomp/releases) page.
 2. Extract and run `encarta95.exe` (pointing it at your `disk01.iso`).
 
-### Option B — Build from Source (MSVC / Visual Studio 2019+ Build Tools)
+### Windows, Option B — Build from Source (MSVC / Visual Studio 2019+ Build Tools)
 Zero third-party libraries or package managers are required — only standard Windows SDK headers (`d2d1`, `dwrite`, `windowscodecs`, `winmm`, `msacm32`, `comdlg32`).
 
 ```cmd
@@ -216,6 +233,30 @@ cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 build\encarta95.exe --iso "path\to\disk01.iso"
 ```
+
+### Linux and macOS (build from source)
+
+Linux (x86-64) and macOS builds use SDL3, Blend2D and HarfBuzz in place of Direct2D. There are no prebuilt releases for them yet, and macOS has not been tested by hand.
+
+You need CMake 3.28+, Ninja, a C++20 compiler and an internet connection for the first configure: CMake downloads pinned versions of the libraries and open-licensed fonts. On Ubuntu:
+
+```sh
+sudo apt install build-essential cmake ninja-build pkg-config libasound2-dev libpulse-dev libpipewire-0.3-dev \
+  libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev libxtst-dev \
+  libxkbcommon-dev libwayland-dev wayland-protocols libdecor-0-dev libdrm-dev libgbm-dev \
+  libgl1-mesa-dev libegl1-mesa-dev libdbus-1-dev libudev-dev
+sudo apt install timgm6mb-soundfont   # for MindMaze music
+```
+
+On macOS: `brew install cmake ninja`.
+
+```sh
+cmake --preset release
+cmake --build --preset release
+./build/encarta95 --iso /path/to/disk01.iso
+```
+
+The executable loads fonts from the `fonts/` folder beside it. MIDI music needs a General MIDI soundfont; set `ENCARTA95_SOUNDFONT` to a `.sf2` file if none is found. The command-line options below work the same way: run `./build/encarta95` in place of `build\encarta95.exe`. On macOS, Cmd acts as Ctrl.
 
 ### CLI Launch Options
 
@@ -242,6 +283,13 @@ Run the headless verification suite against your ISO to validate every engine ac
 
 ```cmd
 build\encarta95_test.exe "path\to\disk01.iso"
+```
+
+On Linux and macOS:
+
+```sh
+./build/encarta95_test /path/to/disk01.iso
+ctest --preset release      # tests that need no disc
 ```
 
 Expected output summary:
