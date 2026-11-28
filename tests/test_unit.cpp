@@ -61,6 +61,24 @@ void test_cp1252() {
     CHECK(cp1252_to_wide("\x81") == std::wstring(1, static_cast<wchar_t>(0x81)));
 }
 
+void test_utf8() {
+    CHECK(utf8_to_wide("") == L"");
+    CHECK(utf8_to_wide("Abc") == L"Abc");
+    CHECK(utf8_to_wide("\xC3\xA9\xE2\x80\x94") == L"\u00E9\u2014");
+    CHECK(utf8_to_wide("a\xFFz") == L"a\uFFFDz");        // invalid byte
+    CHECK(utf8_to_wide("\xE2\x80") == L"\uFFFD");           // truncated sequence
+    CHECK(utf8_to_wide("\xC0\xAF") == L"\uFFFD\uFFFD");     // overlong encoding
+
+    std::wstring emoji = utf8_to_wide("\xF0\x9F\x94\x8A"); // U+1F50A
+    if (sizeof(wchar_t) == 2) {
+        CHECK(emoji == std::wstring({static_cast<wchar_t>(0xD83D), static_cast<wchar_t>(0xDD0A)}));
+    } else {
+        CHECK(emoji == std::wstring(1, static_cast<wchar_t>(0x1F50A)));
+    }
+    CHECK(wide_to_utf8(emoji) == "\xF0\x9F\x94\x8A");
+    CHECK(wide_to_utf8(L"\u00E9\u2014x") == "\xC3\xA9\xE2\x80\x94x");
+}
+
 void test_pcm() {
     DecodedAudio out;
     CHECK(MediaDecoders::decode_wav(make_wav(1, 1, 8, {0x00, 0x80, 0xFF}), out));
@@ -105,6 +123,7 @@ void test_smf() {
 
 int main() {
     test_cp1252();
+    test_utf8();
     test_pcm();
 #ifndef _WIN32
     test_gsm();

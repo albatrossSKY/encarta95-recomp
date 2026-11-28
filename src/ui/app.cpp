@@ -1,16 +1,12 @@
 #include "ui/app.h"
-
-#include <commdlg.h>
-#include <dwmapi.h>
-#include <windowsx.h>
+#include "core/text_codec.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <random>
 #include <thread>
-
-using Microsoft::WRL::ComPtr;
 
 namespace encarta::ui {
 
@@ -22,19 +18,17 @@ constexpr float kRailW = 324.0f;
 constexpr float kAudioBarH = 56.0f;
 
 std::string wide_to_utf8(const std::wstring& w) {
-    if (w.empty()) return {};
-    int len = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
-    std::string out(len, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), out.data(), len, nullptr, nullptr);
-    return out;
+    return encarta::wide_to_utf8(w);
 }
 
 std::wstring utf8_to_wide(const std::string& s) {
-    if (s.empty()) return {};
-    int len = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-    std::wstring out(len, L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), len);
-    return out;
+    return encarta::utf8_to_wide(s);
+}
+
+bool iequals_ascii(const std::string& a, const std::string& b) {
+    return std::equal(a.begin(), a.end(), b.begin(), b.end(), [](char x, char y) {
+        return std::tolower(static_cast<unsigned char>(x)) == std::tolower(static_cast<unsigned char>(y));
+    });
 }
 
 std::wstring format_mmss(double sec) {
@@ -45,7 +39,7 @@ std::wstring format_mmss(double sec) {
     return buf;
 }
 
-bool pt_in_rect(float x, float y, D2D1_RECT_F r) {
+bool pt_in_rect(float x, float y, RectF r) {
     return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
 }
 
@@ -71,58 +65,20 @@ EncartaApp::EncartaApp() {
 EncartaApp::~EncartaApp() {
     stop_decode_worker();
     audio_.stop();
-    discard_device_resources();
+    host_.reset();
 }
 
-bool EncartaApp::init(HINSTANCE hinst, const LaunchOptions& opts) {
-    hinst_ = hinst;
+bool EncartaApp::init(const LaunchOptions& opts) {
     launch_opts_ = opts;
     dark_reading_ = opts.dark_reading;
     theme_ = make_theme(dark_reading_);
 
-    if (!init_d2d_factories()) return false;
+    host_ = platform::create_host(*this);
+    if (!host_) return false;
+    init_text_formats();
 
-    WNDCLASSEXW wc{};
-    wc.cbSize = sizeof(wc);
-    wc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
-    wc.lpfnWndProc = EncartaApp::wnd_proc;
-    wc.hInstance = hinst_;
-    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.lpszClassName = L"Encarta95RemasterWnd";
-    RegisterClassExW(&wc);
-
-    // Compute DPI-scaled initial window size (1420x900 DIP)
-    HDC hdc = GetDC(nullptr);
-    dpi_ = static_cast<float>(GetDeviceCaps(hdc, LOGPIXELSX));
-    ReleaseDC(nullptr, hdc);
-    if (dpi_ < 72.0f) dpi_ = 96.0f;
-
-    int win_w = static_cast<int>(std::lround(1420.0f * dpi_ / 96.0f));
-    int win_h = static_cast<int>(std::lround(900.0f * dpi_ / 96.0f));
-
-    // Clamp to work area
-    RECT wa{};
-    SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
-    int max_w = (wa.right - wa.left) - 40;
-    int max_h = (wa.bottom - wa.top) - 40;
-    if (max_w > 800 && win_w > max_w) win_w = max_w;
-    if (max_h > 600 && win_h > max_h) win_h = max_h;
-
-    int pos_x = wa.left + ((wa.right - wa.left) - win_w) / 2;
-    int pos_y = wa.top + ((wa.bottom - wa.top) - win_h) / 2;
-
-    hwnd_ = CreateWindowExW(
-        0,
-        wc.lpszClassName,
-        L"Microsoft Encarta '95 — Windows 11 Remaster",
-        WS_OVERLAPPEDWINDOW,
-        pos_x, pos_y, win_w, win_h,
-        nullptr, nullptr, hinst_, this);
-    if (!hwnd_) return false;
-
-    // Enable Windows 11 Dark Title Bar
-    BOOL dark_bar = TRUE;
-    DwmSetWindowAttribute(hwnd_, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark_bar, sizeof(dark_bar));
+    // DPI-scaled initial window size (1420x900 DIP)
+    if (!host_->create_window(L"Microsoft Encarta '95 \u2014 Windows 11 Remaster", 1420.0f, 900.0f)) return false;
 
     // Open Encarta 95 ISO
     start_decode_worker();
@@ -230,8 +186,8 @@ bool EncartaApp::init(HINSTANCE hinst, const LaunchOptions& opts) {
             uint32_t linked_tid = 0xFFFFFFFFu;
             std::string target = opts.play_motion;
             for (const auto& ge : db_.gallery_entries()) {
-                if (_stricmp(ge.r_id.c_str(), target.c_str()) == 0 ||
-                    _stricmp(ge.asset_stem.c_str(), target.c_str()) == 0) {
+                if (iequals_ascii(ge.r_id, target) ||
+                    iequals_ascii(ge.asset_stem, target)) {
                     db_.resolve_media_ref(ge.r_id, ge.title, 0, mr);
                     linked_tid = ge.article_topic_id;
                     break;
@@ -248,10 +204,9 @@ bool EncartaApp::init(HINSTANCE hinst, const LaunchOptions& opts) {
 
     // Headless / unattended screenshot verification mode
     if (!opts.screenshot_path.empty()) {
-        RECT cr{};
-        GetClientRect(hwnd_, &cr);
-        dip_w_ = (cr.right - cr.left) * 96.0f / dpi_;
-        dip_h_ = (cr.bottom - cr.top) * 96.0f / dpi_;
+        SizeF client = host_->client_size();
+        dip_w_ = client.width;
+        dip_h_ = client.height;
 
         // Do one dry render pass to enqueue all visible media items, then wait for worker completion
         if (view_mode_ == ViewMode::Gallery) {
@@ -291,7 +246,7 @@ bool EncartaApp::init(HINSTANCE hinst, const LaunchOptions& opts) {
                 busy = !decode_queue_.empty();
             }
             if (!busy) break;
-            Sleep(50);
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
         if (opts.open_first_lightbox && has_article_ && !current_article_.media.empty()) {
             for (const auto& m : current_article_.media) {
@@ -307,20 +262,18 @@ bool EncartaApp::init(HINSTANCE hinst, const LaunchOptions& opts) {
                     busy = !decode_queue_.empty();
                 }
                 if (!busy) break;
-                Sleep(50);
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
             }
         }
         capture_screenshot_png(opts.screenshot_path);
-        DestroyWindow(hwnd_);
-        hwnd_ = nullptr;
+        host_->destroy();
         return true;
     }
 
-    ShowWindow(hwnd_, SW_SHOW);
-    UpdateWindow(hwnd_);
-    SetTimer(hwnd_, kTimerAudio, 120, nullptr);
-    SetTimer(hwnd_, kTimerCaret, 520, nullptr);
-    SetTimer(hwnd_, kTimerMotion, 33, nullptr);
+    host_->show();
+    host_->set_timer(kTimerAudio, 120);
+    host_->set_timer(kTimerCaret, 520);
+    host_->set_timer(kTimerMotion, 33);
 
     // Subtle authentic Encarta 95 startup chime if available
     if (!ui_intro_wav_.empty()) {
@@ -330,121 +283,39 @@ bool EncartaApp::init(HINSTANCE hinst, const LaunchOptions& opts) {
 }
 
 int EncartaApp::run() {
-    if (!hwnd_) return 0; // Screenshot mode already finished cleanly
-    MSG msg{};
-    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
-    }
-    return static_cast<int>(msg.wParam);
+    return host_->run();
 }
 
-bool EncartaApp::init_d2d_factories() {
-    if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, d2d_factory_.GetAddressOf()))) return false;
-    if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
-                                   reinterpret_cast<IUnknown**>(dwrite_factory_.GetAddressOf())))) return false;
-    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
-                                IID_PPV_ARGS(wic_factory_.GetAddressOf())))) return false;
-
-    auto mk_fmt = [&](ComPtr<IDWriteTextFormat>& out, const wchar_t* face, float sz,
-                      DWRITE_FONT_WEIGHT wt = DWRITE_FONT_WEIGHT_NORMAL,
-                      DWRITE_FONT_STYLE st = DWRITE_FONT_STYLE_NORMAL,
-                      DWRITE_TEXT_ALIGNMENT ta = DWRITE_TEXT_ALIGNMENT_LEADING,
-                      DWRITE_PARAGRAPH_ALIGNMENT pa = DWRITE_PARAGRAPH_ALIGNMENT_NEAR) {
-        dwrite_factory_->CreateTextFormat(face, nullptr, wt, st, DWRITE_FONT_STRETCH_NORMAL, sz, L"en-us", out.GetAddressOf());
-        if (out) {
-            out->SetTextAlignment(ta);
-            out->SetParagraphAlignment(pa);
-        }
+void EncartaApp::init_text_formats() {
+    using gfx::ParagraphAlign;
+    using gfx::TextAlign;
+    auto mk_fmt = [&](TextFormatPtr& out, const wchar_t* face, float sz,
+                      FontWeight wt = FontWeight::Normal,
+                      FontStyle st = FontStyle::Normal,
+                      TextAlign ta = TextAlign::Leading,
+                      ParagraphAlign pa = ParagraphAlign::Near,
+                      bool ellipsis = false) {
+        out = host_->text().create_format({face, sz, wt, st, ta, pa, ellipsis});
     };
 
-    mk_fmt(fmt_brand_,    L"Georgia",  17.5f, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    mk_fmt(fmt_ui_,       L"Segoe UI", 13.5f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    mk_fmt(fmt_ui_bold_,  L"Segoe UI", 13.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    mk_fmt(fmt_ui_small_, L"Segoe UI", 11.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    mk_fmt(fmt_center_,   L"Segoe UI", 12.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    mk_fmt(fmt_title_,    L"Georgia",  31.0f, DWRITE_FONT_WEIGHT_BOLD);
-    mk_fmt(fmt_h1_,       L"Georgia",  20.5f, DWRITE_FONT_WEIGHT_BOLD);
-    mk_fmt(fmt_h2_,       L"Segoe UI", 16.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
-    mk_fmt(fmt_body_,     L"Segoe UI", 15.0f, DWRITE_FONT_WEIGHT_NORMAL);
-    mk_fmt(fmt_caption_,  L"Segoe UI", 12.5f, DWRITE_FONT_WEIGHT_NORMAL);
-
-    if (fmt_ui_) {
-        DWRITE_TRIMMING tr{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
-        ComPtr<IDWriteInlineObject> ell;
-        dwrite_factory_->CreateEllipsisTrimmingSign(fmt_ui_.Get(), ell.GetAddressOf());
-        fmt_ui_->SetTrimming(&tr, ell.Get());
-        fmt_ui_->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-    }
-    if (fmt_ui_bold_) {
-        DWRITE_TRIMMING tr{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
-        ComPtr<IDWriteInlineObject> ell;
-        dwrite_factory_->CreateEllipsisTrimmingSign(fmt_ui_bold_.Get(), ell.GetAddressOf());
-        fmt_ui_bold_->SetTrimming(&tr, ell.Get());
-        fmt_ui_bold_->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-    }
-    if (fmt_ui_small_) {
-        DWRITE_TRIMMING tr{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
-        ComPtr<IDWriteInlineObject> ell;
-        dwrite_factory_->CreateEllipsisTrimmingSign(fmt_ui_small_.Get(), ell.GetAddressOf());
-        fmt_ui_small_->SetTrimming(&tr, ell.Get());
-        fmt_ui_small_->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-    }
-    return true;
+    mk_fmt(fmt_brand_,    L"Georgia",  17.5f, FontWeight::Bold, FontStyle::Normal, TextAlign::Leading, ParagraphAlign::Center);
+    mk_fmt(fmt_ui_,       L"Segoe UI", 13.5f, FontWeight::Normal, FontStyle::Normal, TextAlign::Leading, ParagraphAlign::Center, true);
+    mk_fmt(fmt_ui_bold_,  L"Segoe UI", 13.5f, FontWeight::SemiBold, FontStyle::Normal, TextAlign::Leading, ParagraphAlign::Center, true);
+    mk_fmt(fmt_ui_small_, L"Segoe UI", 11.5f, FontWeight::SemiBold, FontStyle::Normal, TextAlign::Leading, ParagraphAlign::Center, true);
+    mk_fmt(fmt_center_,   L"Segoe UI", 12.5f, FontWeight::SemiBold, FontStyle::Normal, TextAlign::Center, ParagraphAlign::Center);
+    mk_fmt(fmt_title_,    L"Georgia",  31.0f, FontWeight::Bold);
+    mk_fmt(fmt_h1_,       L"Georgia",  20.5f, FontWeight::Bold);
+    mk_fmt(fmt_h2_,       L"Segoe UI", 16.0f, FontWeight::SemiBold);
+    mk_fmt(fmt_body_,     L"Segoe UI", 15.0f, FontWeight::Normal);
+    mk_fmt(fmt_caption_,  L"Segoe UI", 12.5f, FontWeight::Normal);
 }
 
-bool EncartaApp::create_device_resources() {
-    if (hwnd_rt_) return true;
-    RECT rc{};
-    GetClientRect(hwnd_, &rc);
-    D2D1_SIZE_U sz = D2D1::SizeU(
-        std::max<UINT32>(1, rc.right - rc.left),
-        std::max<UINT32>(1, rc.bottom - rc.top));
-
-    D2D1_RENDER_TARGET_PROPERTIES rt_props = D2D1::RenderTargetProperties();
-    rt_props.dpiX = dpi_;
-    rt_props.dpiY = dpi_;
-    D2D1_HWND_RENDER_TARGET_PROPERTIES hwnd_props = D2D1::HwndRenderTargetProperties(hwnd_, sz);
-
-    if (FAILED(d2d_factory_->CreateHwndRenderTarget(rt_props, hwnd_props, hwnd_rt_.GetAddressOf()))) {
-        return false;
-    }
-    hwnd_rt_->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
+void EncartaApp::on_canvas_reset() {
     gpu_bitmaps_.clear();
-    motion_frame_bmp_.Reset();
+    motion_frame_bmp_.reset();
     motion_bmp_dirty_ = true;
-    frac_mand_bmp_.Reset();
+    frac_mand_bmp_.reset();
     frac_mand_dirty_ = true;
-    cached_brush_.Reset();
-    cached_brush_rt_ = nullptr;
-    return true;
-}
-
-void EncartaApp::discard_device_resources() {
-    gpu_bitmaps_.clear();
-    motion_frame_bmp_.Reset();
-    motion_bmp_dirty_ = true;
-    frac_mand_bmp_.Reset();
-    frac_mand_dirty_ = true;
-    cached_brush_.Reset();
-    cached_brush_rt_ = nullptr;
-    hwnd_rt_.Reset();
-}
-
-ComPtr<ID2D1Bitmap> EncartaApp::create_d2d_bitmap(ID2D1RenderTarget* rt, const ImageBGRA& img) {
-    if (!rt || !img.valid()) return nullptr;
-    D2D1_BITMAP_PROPERTIES props = D2D1::BitmapProperties(
-        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
-    ComPtr<ID2D1Bitmap> bmp;
-    if (FAILED(rt->CreateBitmap(
-            D2D1::SizeU(static_cast<UINT32>(img.width), static_cast<UINT32>(img.height)),
-            img.pixels.data(),
-            static_cast<UINT32>(img.width * 4),
-            props,
-            bmp.GetAddressOf()))) {
-        return nullptr;
-    }
-    return bmp;
 }
 
 bool EncartaApp::open_database(const std::filesystem::path& path) {
@@ -460,7 +331,7 @@ bool EncartaApp::open_database(const std::filesystem::path& path) {
         failed_images_.clear();
     }
     gpu_bitmaps_.clear();
-    motion_frame_bmp_.Reset();
+    motion_frame_bmp_.reset();
     motion_open_ = false;
     motion_playing_ = false;
     avi_player_.close();
@@ -510,27 +381,17 @@ bool EncartaApp::open_database(const std::filesystem::path& path) {
         mm_clue_return_active_ = false;
     }
 
-    if (hwnd_) {
+    if (host_) {
         std::wstring title = L"Microsoft Encarta '95 Remaster  —  " + path.filename().wstring();
-        SetWindowTextW(hwnd_, title.c_str());
-        InvalidateRect(hwnd_, nullptr, FALSE);
+        host_->set_title(title);
+        invalidate();
     }
     return true;
 }
 
 void EncartaApp::prompt_open_iso() {
-    wchar_t file_buf[MAX_PATH]{};
-    OPENFILENAMEW ofn{};
-    ofn.lStructSize = sizeof(ofn);
-    ofn.hwndOwner = hwnd_;
-    ofn.lpstrFilter = L"Encarta 95 Disc Image (*.iso)\0*.iso\0All Files (*.*)\0*.*\0";
-    ofn.lpstrFile = file_buf;
-    ofn.nMaxFile = MAX_PATH;
-    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
-    ofn.lpstrTitle = L"Select Microsoft Encarta 95 disk01.iso";
-    if (GetOpenFileNameW(&ofn)) {
-        open_database(file_buf);
-    }
+    host_->open_file_dialog(L"Select Microsoft Encarta 95 disk01.iso", L"Encarta 95 Disc Image (*.iso)", L"*.iso",
+                            [this](const std::filesystem::path& p) { open_database(p); });
 }
 
 void EncartaApp::play_ui_click() {
@@ -637,7 +498,7 @@ void EncartaApp::navigate_to_article(uint32_t topic_id, bool push_history) {
             enqueue_media_decode(key, m, false, scale, remaster_2x_, true);
         }
     }
-    if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+    invalidate();
 }
 
 void EncartaApp::navigate_back() {
@@ -713,7 +574,7 @@ void EncartaApp::start_decode_worker() {
             }
             active_decodes_.fetch_sub(1);
 
-            if (hwnd_) PostMessageW(hwnd_, WM_APP_MEDIA_READY, 0, 0);
+            if (host_) host_->wake();
         }
     });
 }
@@ -786,12 +647,12 @@ void EncartaApp::open_lightbox(const MediaRef& ref, uint32_t linked_article_id) 
     if (!ref.stream_name.empty()) {
         enqueue_media_decode(lightbox_img_key_, ref, false, scale, remaster_2x_, true);
     }
-    if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+    invalidate();
 }
 
 void EncartaApp::close_lightbox() {
     lightbox_open_ = false;
-    if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+    invalidate();
 }
 
 void EncartaApp::play_media_audio(const MediaRef& ref) {
@@ -803,7 +664,7 @@ void EncartaApp::play_media_audio(const MediaRef& ref) {
     } else {
         audio_.play_wav(bytes.data(), bytes.size(), ref.title);
     }
-    if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+    invalidate();
 }
 
 void EncartaApp::play_hilite_audio(const std::string& wav_name, const std::string& title) {
@@ -811,7 +672,7 @@ void EncartaApp::play_hilite_audio(const std::string& wav_name, const std::strin
     std::vector<uint8_t> wav;
     if (db_.load_hilite_audio(wav_name, wav)) {
         audio_.play_wav(wav.data(), wav.size(), title);
-        if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+        invalidate();
     }
 }
 
@@ -834,7 +695,7 @@ void EncartaApp::select_anatomy_system(size_t sys_idx) {
     anatomy_sys_idx_ = std::min(sys_idx, db_.anatomy_systems().size() - 1);
     anatomy_plate_idx_ = 0;
     anatomy_plate_scroll_ = 0.0f;
-    if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+    invalidate();
 }
 
 void EncartaApp::open_motion_player(const MediaRef& ref, uint32_t linked_article_id) {
@@ -879,7 +740,7 @@ void EncartaApp::open_motion_player(const MediaRef& ref, uint32_t linked_article
             audio_.play_pcm(mmm_player_.audio(), motion_ref_.title, 0.0);
         }
     }
-    if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+    invalidate();
 }
 
 void EncartaApp::close_motion_player() {
@@ -887,11 +748,11 @@ void EncartaApp::close_motion_player() {
         audio_.stop();
         avi_player_.close();
         mmm_player_.close();
-        motion_frame_bmp_.Reset();
+        motion_frame_bmp_.reset();
         motion_frame_bgra_ = {};
         motion_open_ = false;
         motion_playing_ = false;
-        if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+        invalidate();
     }
 }
 
@@ -931,7 +792,7 @@ void EncartaApp::toggle_motion_play() {
             }
         }
     }
-    if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+    invalidate();
 }
 
 void EncartaApp::seek_motion_to(size_t frame_idx) {
@@ -951,7 +812,7 @@ void EncartaApp::seek_motion_to(size_t frame_idx) {
             audio_.play_pcm(pcm, motion_ref_.title, motion_elapsed_sec_);
         }
     }
-    if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+    invalidate();
 }
 
 void EncartaApp::tick_motion_player() {
@@ -977,13 +838,13 @@ void EncartaApp::tick_motion_player() {
         motion_frame_idx_ = total - 1;
         motion_playing_ = false;
         render_current_motion_frame();
-        if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+        invalidate();
         return;
     }
     if (target != motion_frame_idx_) {
         motion_frame_idx_ = target;
         render_current_motion_frame();
-        if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+        invalidate();
     }
 }
 
@@ -1034,42 +895,39 @@ void EncartaApp::rebuild_article_layouts(float body_width) {
             continue;
         }
 
-        IDWriteTextFormat* base_fmt = para.is_heading
-            ? (para.heading_level == 1 ? fmt_h1_.Get() : fmt_h2_.Get())
-            : fmt_body_.Get();
+        const TextFormat* base_fmt = para.is_heading
+            ? (para.heading_level == 1 ? fmt_h1_.get() : fmt_h2_.get())
+            : fmt_body_.get();
 
-        ComPtr<IDWriteTextLayout> layout;
-        if (SUCCEEDED(dwrite_factory_->CreateTextLayout(
-                full_text.c_str(), static_cast<UINT32>(full_text.size()),
-                base_fmt, body_width, 10000.0f, layout.GetAddressOf()))) {
+        TextLayoutPtr layout = base_fmt ? host_->text().create_layout(full_text, *base_fmt, body_width, 10000.0f) : nullptr;
+        if (layout) {
             // Set comfortable modern editorial line spacing
             if (!para.is_heading) {
-                layout->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_PROPORTIONAL, 1.42f, 1.1f);
+                layout->set_line_spacing(1.42f, 1.1f);
             }
 
             // Apply authentic Encarta 95 per-run formatting (bold headwords, italics, MS Reference 1/2, links)
             for (const auto& rs : ranges) {
-                DWRITE_TEXT_RANGE tr{rs.start, rs.len};
+                TextRange tr{rs.start, rs.len};
                 if (!para.is_heading && rs.font_id >= 0 && rs.font_id < static_cast<int>(fonts.size())) {
                     const auto& fd = fonts[rs.font_id];
                     if (fd.is_symbol_font) {
-                        layout->SetFontFamilyName(fd.face_name.c_str(), tr);
+                        layout->set_font_family(fd.face_name, tr);
                     }
                     if (fd.weight >= 600) {
-                        layout->SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, tr);
+                        layout->set_font_weight(FontWeight::Bold, tr);
                     }
                     if (fd.italic) {
-                        layout->SetFontStyle(DWRITE_FONT_STYLE_ITALIC, tr);
+                        layout->set_font_style(FontStyle::Italic, tr);
                     }
                 }
                 if (rs.is_link && rs.target_tid != 0xFFFFFFFFu) {
-                    layout->SetUnderline(TRUE, tr);
-                    layout->SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD, tr);
+                    layout->set_underline(true, tr);
+                    layout->set_font_weight(FontWeight::SemiBold, tr);
                 }
             }
 
-            DWRITE_TEXT_METRICS tm{};
-            layout->GetMetrics(&tm);
+            gfx::TextMetrics tm = layout->metrics();
             if (para.is_heading && cur_y > 0.0f) {
                 cur_y += (para.heading_level == 1) ? 20.0f : 12.0f;
             }
@@ -1087,65 +945,43 @@ void EncartaApp::rebuild_article_layouts(float body_width) {
 // Drawing Helpers & Main Render Pipeline
 // ============================================================================
 
-ID2D1SolidColorBrush* EncartaApp::brush(ID2D1RenderTarget* rt, D2D1_COLOR_F col) {
-    if (!cached_brush_ || cached_brush_rt_ != rt) {
-        cached_brush_.Reset();
-        rt->CreateSolidColorBrush(col, cached_brush_.GetAddressOf());
-        cached_brush_rt_ = rt;
-    } else {
-        cached_brush_->SetColor(col);
-    }
-    return cached_brush_.Get();
+void EncartaApp::draw_rounded_box(Canvas* rt, RectF r, float radius, Color fill, Color stroke, float stroke_w) {
+    if (fill.a > 0.001f) rt->fill_rounded_rect(r, radius, radius, fill);
+    if (stroke.a > 0.001f && stroke_w > 0.0f) rt->draw_rounded_rect(r, radius, radius, stroke, stroke_w);
 }
 
-void EncartaApp::draw_rounded_box(ID2D1RenderTarget* rt, D2D1_RECT_F r, float radius, D2D1_COLOR_F fill, D2D1_COLOR_F stroke, float stroke_w) {
-    D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(r, radius, radius);
-    if (fill.a > 0.001f) rt->FillRoundedRectangle(rr, brush(rt, fill));
-    if (stroke.a > 0.001f && stroke_w > 0.0f) rt->DrawRoundedRectangle(rr, brush(rt, stroke), stroke_w);
-}
-
-void EncartaApp::draw_text(ID2D1RenderTarget* rt, const std::wstring& s, IDWriteTextFormat* fmt, D2D1_RECT_F r, D2D1_COLOR_F col) {
+void EncartaApp::draw_text(Canvas* rt, const std::wstring& s, const TextFormat* fmt, RectF r, Color col) {
     if (!fmt || s.empty()) return;
-    rt->DrawTextW(s.c_str(), static_cast<UINT32>(s.size()), fmt, r, brush(rt, col), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    rt->draw_text(s, fmt, r, col);
 }
 
-void EncartaApp::draw_ply2_overlay(ID2D1RenderTarget* rt, const Ply2Object& geom, D2D1_RECT_F dst, int src_w, int src_h,
-                                   D2D1_COLOR_F fill, D2D1_COLOR_F stroke, float stroke_w) {
+void EncartaApp::draw_ply2_overlay(Canvas* rt, const Ply2Object& geom, RectF dst, int src_w, int src_h,
+                                   Color fill, Color stroke, float stroke_w) {
     if (!rt || src_w <= 0 || src_h <= 0) return;
     float sx = (dst.right - dst.left) / static_cast<float>(src_w);
     float sy = (dst.bottom - dst.top) / static_cast<float>(src_h);
-    auto map_pt = [&](float px, float py) -> D2D1_POINT_2F {
-        return D2D1::Point2F(dst.left + px * sx, dst.top + py * sy);
+    auto map_pt = [&](float px, float py) -> PointF {
+        return PointF(dst.left + px * sx, dst.top + py * sy);
     };
 
     if (geom.shape_type == 0) {
-        D2D1_RECT_F r = D2D1::RectF(
+        RectF r = RectF(
             dst.left + geom.x1 * sx, dst.top + geom.y1 * sy,
             dst.left + geom.x2 * sx, dst.top + geom.y2 * sy);
-        if (fill.a > 0.001f) rt->FillRectangle(r, brush(rt, fill));
-        if (stroke.a > 0.001f && stroke_w > 0.0f) rt->DrawRectangle(r, brush(rt, stroke), stroke_w);
+        if (fill.a > 0.001f) rt->fill_rect(r, fill);
+        if (stroke.a > 0.001f && stroke_w > 0.0f) rt->draw_rect(r, stroke, stroke_w);
     } else if (geom.shape_type == 1) {
         float rx = std::max(5.0f, geom.radius * sx);
         float ry = std::max(5.0f, geom.radius * sy);
-        D2D1_ELLIPSE e = D2D1::Ellipse(map_pt(static_cast<float>(geom.cx), static_cast<float>(geom.cy)), rx, ry);
-        if (fill.a > 0.001f) rt->FillEllipse(e, brush(rt, fill));
-        if (stroke.a > 0.001f && stroke_w > 0.0f) rt->DrawEllipse(e, brush(rt, stroke), stroke_w);
-    } else if (geom.shape_type == 2 && geom.points.size() >= 3 && d2d_factory_) {
-        ComPtr<ID2D1PathGeometry> path;
-        if (SUCCEEDED(d2d_factory_->CreatePathGeometry(path.GetAddressOf()))) {
-            ComPtr<ID2D1GeometrySink> sink;
-            if (SUCCEEDED(path->Open(sink.GetAddressOf()))) {
-                sink->BeginFigure(map_pt(static_cast<float>(geom.points[0].x), static_cast<float>(geom.points[0].y)),
-                                  D2D1_FIGURE_BEGIN_FILLED);
-                for (size_t i = 1; i < geom.points.size(); ++i) {
-                    sink->AddLine(map_pt(static_cast<float>(geom.points[i].x), static_cast<float>(geom.points[i].y)));
-                }
-                sink->EndFigure(D2D1_FIGURE_END_CLOSED);
-                sink->Close();
-                if (fill.a > 0.001f) rt->FillGeometry(path.Get(), brush(rt, fill));
-                if (stroke.a > 0.001f && stroke_w > 0.0f) rt->DrawGeometry(path.Get(), brush(rt, stroke), stroke_w);
-            }
-        }
+        Ellipse e = Ellipse(map_pt(static_cast<float>(geom.cx), static_cast<float>(geom.cy)), rx, ry);
+        if (fill.a > 0.001f) rt->fill_ellipse(e, fill);
+        if (stroke.a > 0.001f && stroke_w > 0.0f) rt->draw_ellipse(e, stroke, stroke_w);
+    } else if (geom.shape_type == 2 && geom.points.size() >= 3) {
+        std::vector<PointF> pts;
+        pts.reserve(geom.points.size());
+        for (const auto& p : geom.points) pts.push_back(map_pt(static_cast<float>(p.x), static_cast<float>(p.y)));
+        if (fill.a > 0.001f) rt->fill_polygon(pts, fill);
+        if (stroke.a > 0.001f && stroke_w > 0.0f) rt->draw_polygon(pts, stroke, stroke_w);
     }
 }
 
@@ -1167,7 +1003,7 @@ void EncartaApp::atlas_select_map(int map_idx_1based, int highlight_feature_idx)
             }
         }
     }
-    if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+    invalidate();
 }
 
 void EncartaApp::atlas_refresh_search() {
@@ -1184,7 +1020,7 @@ void EncartaApp::atlas_play_pronunciation(const std::string& wav_stream, const s
     std::vector<uint8_t> wbytes;
     if (db_.atlas().load_pronunciation_wav(wav_stream, wbytes)) {
         audio_.play_wav(wbytes.data(), wbytes.size(), "Pronunciation: " + place_name);
-        if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+        invalidate();
     }
 }
 
@@ -1228,7 +1064,7 @@ void EncartaApp::timeline_select_hotspot(int hs_idx, bool center_on_mural) {
             break;
         }
     }
-    if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+    invalidate();
 }
 
 void EncartaApp::timeline_jump_to_year(int32_t year) {
@@ -1258,7 +1094,7 @@ void EncartaApp::timeline_jump_to_year(int32_t year) {
     if (best_idx >= 0) {
         timeline_select_hotspot(best_idx, false);
     }
-    if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+    invalidate();
 }
 
 // ============================================================================
@@ -1299,7 +1135,8 @@ void EncartaApp::mm_start_new_game(bool enter_atrium) {
 
     // Seed RNG freshly in interactive runs, deterministic in headless screenshot mode!
     if (launch_opts_.screenshot_path.empty()) {
-        mm_rng_ = static_cast<uint32_t>(GetTickCount64() ^ 0x1995CAFEu);
+        mm_rng_ = static_cast<uint32_t>(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                      std::chrono::steady_clock::now().time_since_epoch()).count()) ^ 0x1995CAFEu);
     } else {
         mm_rng_ = 0x1995BEEFu;
     }
@@ -1310,7 +1147,7 @@ void EncartaApp::mm_start_new_game(bool enter_atrium) {
     } else {
         mm_enter_floor(1);
     }
-    if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+    invalidate();
 }
 
 void EncartaApp::mm_enter_floor(int level_1based) {
@@ -1329,7 +1166,7 @@ void EncartaApp::mm_enter_floor(int level_1based) {
     if (mm_floor_level_ == 1) mm_play_music("BGLOOP1.MID");
     else if (mm_floor_level_ == 2) mm_play_music("BGLOOP2.MID");
     else mm_play_music("BGLOOP3.MID");
-    if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+    invalidate();
 }
 
 void EncartaApp::mm_rebuild_current_room() {
@@ -1373,7 +1210,7 @@ void EncartaApp::mm_enter_room(int rx, int ry, bool play_footstep) {
         mm_play_sfx("FOOT" + std::to_string(step_num) + ".WAV");
     }
     mm_rebuild_current_room();
-    if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+    invalidate();
 }
 
 void EncartaApp::mm_try_move(int dx, int dy, bool is_tower_ascend) {
@@ -1442,7 +1279,7 @@ void EncartaApp::mm_begin_question(int target_x, int target_y, bool is_tower_asc
 
     mm_phase_ = MindMazePhase::Question;
     mm_play_music("QUESTION.MID");
-    if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+    invalidate();
 }
 
 void EncartaApp::mm_submit_answer(int display_choice_idx) {
@@ -1479,7 +1316,7 @@ void EncartaApp::mm_submit_answer(int display_choice_idx) {
             mm_q_feedback_ = "Sorry, that answer is incorrect. Please try again! (-1 Match)";
         }
     }
-    if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+    invalidate();
 }
 
 void EncartaApp::mm_finish_question_and_move() {
@@ -1511,7 +1348,7 @@ void EncartaApp::mm_finish_question_and_move() {
     } else {
         mm_phase_ = MindMazePhase::Exploring;
     }
-    if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+    invalidate();
 }
 
 void EncartaApp::mm_strike_match() {
@@ -1532,7 +1369,7 @@ void EncartaApp::mm_strike_match() {
     mm_dialogue_open_ = true;
     mm_dialogue_speaker_ = "Torchlight Vision";
     mm_dialogue_text_ = "Your struck match illuminates the surrounding chambers and reveals the golden Tower Stairs on your castle map!";
-    if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+    invalidate();
 }
 
 void EncartaApp::mm_lookup_clue() {
@@ -1564,96 +1401,54 @@ void EncartaApp::mm_tick_timer() {
         int min_floor = 150;
         if (mm_q_points_avail_ > min_floor) {
             mm_q_points_avail_ = std::max(min_floor, mm_q_points_avail_ - 10);
-            if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+            invalidate();
         }
     }
 }
 
-void EncartaApp::add_hit(bool collect, D2D1_RECT_F rect, const std::string& id, std::function<void()> cb) {
+void EncartaApp::add_hit(bool collect, RectF rect, const std::string& id, std::function<void()> cb) {
     if (collect) {
         hit_regions_.push_back({rect, id, std::move(cb)});
     }
 }
 
-void EncartaApp::paint() {
-    if (!hwnd_ || !create_device_resources()) return;
-
-    RECT rc{};
-    GetClientRect(hwnd_, &rc);
-    dip_w_ = (rc.right - rc.left) * 96.0f / dpi_;
-    dip_h_ = (rc.bottom - rc.top) * 96.0f / dpi_;
-
-    hwnd_rt_->BeginDraw();
-    render_scene(hwnd_rt_.Get(), dip_w_, dip_h_, true);
-    HRESULT hr = hwnd_rt_->EndDraw();
-    if (hr == D2DERR_RECREATE_TARGET) {
-        discard_device_resources();
-    }
+void EncartaApp::on_paint(Canvas& canvas, float width, float height) {
+    dip_w_ = width;
+    dip_h_ = height;
+    render_scene(&canvas, dip_w_, dip_h_, true);
 }
 
 bool EncartaApp::capture_screenshot_png(const std::filesystem::path& path) {
-    UINT px_w = std::max<UINT>(1280, static_cast<UINT>(std::lround(dip_w_ * dpi_ / 96.0f)));
-    UINT px_h = std::max<UINT>(800, static_cast<UINT>(std::lround(dip_h_ * dpi_ / 96.0f)));
+    float dpi = host_->dpi();
+    int px_w = std::max(1280, static_cast<int>(std::lround(dip_w_ * dpi / 96.0f)));
+    int px_h = std::max(800, static_cast<int>(std::lround(dip_h_ * dpi / 96.0f)));
 
-    ComPtr<IWICBitmap> wic_bmp;
-    if (FAILED(wic_factory_->CreateBitmap(px_w, px_h, GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, wic_bmp.GetAddressOf()))) {
-        return false;
-    }
+    auto off = host_->create_offscreen(px_w, px_h, dpi);
+    if (!off) return false;
 
-    D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
-        D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
-        dpi_, dpi_);
-    ComPtr<ID2D1RenderTarget> rt;
-    if (FAILED(d2d_factory_->CreateWicBitmapRenderTarget(wic_bmp.Get(), props, rt.GetAddressOf()))) {
-        return false;
-    }
-    rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-
-    // Clear GPU bitmap cache temporarily since WIC RT is a distinct render target
+    // Bitmaps belong to a canvas, so park the on-screen cache while rendering offscreen
     auto saved_gpu = std::move(gpu_bitmaps_);
     auto saved_motion_bmp = std::move(motion_frame_bmp_);
     bool saved_dirty = motion_bmp_dirty_;
     gpu_bitmaps_.clear();
-    motion_frame_bmp_.Reset();
+    motion_frame_bmp_.reset();
     motion_bmp_dirty_ = true;
-    cached_brush_.Reset();
-    cached_brush_rt_ = nullptr;
 
-    rt->BeginDraw();
-    render_scene(rt.Get(), px_w * 96.0f / dpi_, px_h * 96.0f / dpi_, false);
-    rt->EndDraw();
+    Canvas& canvas = off->begin();
+    render_scene(&canvas, px_w * 96.0f / dpi, px_h * 96.0f / dpi, false);
+    off->end();
 
     gpu_bitmaps_ = std::move(saved_gpu);
     motion_frame_bmp_ = std::move(saved_motion_bmp);
     motion_bmp_dirty_ = saved_dirty;
-    cached_brush_.Reset();
-    cached_brush_rt_ = nullptr;
 
-    ComPtr<IWICStream> stream;
-    ComPtr<IWICBitmapEncoder> enc;
-    ComPtr<IWICBitmapFrameEncode> frame;
-    if (FAILED(wic_factory_->CreateStream(stream.GetAddressOf())) ||
-        FAILED(stream->InitializeFromFilename(path.wstring().c_str(), GENERIC_WRITE)) ||
-        FAILED(wic_factory_->CreateEncoder(GUID_ContainerFormatPng, nullptr, enc.GetAddressOf())) ||
-        FAILED(enc->Initialize(stream.Get(), WICBitmapEncoderNoCache)) ||
-        FAILED(enc->CreateNewFrame(frame.GetAddressOf(), nullptr)) ||
-        FAILED(frame->Initialize(nullptr)) ||
-        FAILED(frame->SetSize(px_w, px_h))) {
-        return false;
-    }
-    WICPixelFormatGUID pf = GUID_WICPixelFormat32bppPBGRA;
-    frame->SetPixelFormat(&pf);
-    frame->WriteSource(wic_bmp.Get(), nullptr);
-    frame->Commit();
-    enc->Commit();
-    return true;
+    return off->save_png(path);
 }
 
-void EncartaApp::render_scene(ID2D1RenderTarget* rt, float w, float h, bool collect_hits) {
+void EncartaApp::render_scene(Canvas* rt, float w, float h, bool collect_hits) {
     if (collect_hits) hit_regions_.clear();
 
-    rt->Clear(theme_.chrome_bg);
+    rt->clear(theme_.chrome_bg);
 
     render_top_ribbon(rt, w, collect_hits);
 
@@ -1670,16 +1465,16 @@ void EncartaApp::render_scene(ID2D1RenderTarget* rt, float w, float h, bool coll
 
     if (!db_.is_open()) {
         // Prompt user to select disk01.iso
-        rt->FillRectangle(D2D1::RectF(main_x, content_y, w, content_y + content_h), brush(rt, theme_.page_bg));
+        rt->fill_rect(RectF(main_x, content_y, w, content_y + content_h), theme_.page_bg);
         float cx = main_x + main_w * 0.5f;
         float cy = content_y + content_h * 0.45f;
-        draw_text(rt, L"Welcome to Microsoft Encarta '95 Remaster", fmt_title_.Get(),
-                  D2D1::RectF(cx - 320, cy - 60, cx + 320, cy), theme_.text_heading);
+        draw_text(rt, L"Welcome to Microsoft Encarta '95 Remaster", fmt_title_.get(),
+                  RectF(cx - 320, cy - 60, cx + 320, cy), theme_.text_heading);
         draw_text(rt, L"Select your Microsoft Encarta 95 disk01.iso image to launch all 26,249 articles & multimedia.",
-                  fmt_body_.Get(), D2D1::RectF(cx - 320, cy + 4, cx + 320, cy + 54), theme_.text_secondary);
-        D2D1_RECT_F btn = D2D1::RectF(cx - 110, cy + 68, cx + 110, cy + 108);
+                  fmt_body_.get(), RectF(cx - 320, cy + 4, cx + 320, cy + 54), theme_.text_secondary);
+        RectF btn = RectF(cx - 110, cy + 68, cx + 110, cy + 108);
         draw_rounded_box(rt, btn, 8.0f, is_hovered("open_iso_big") ? theme_.accent_teal_hover : theme_.accent_teal);
-        draw_text(rt, L"Open disk01.iso...", fmt_center_.Get(), btn, rgba(0xFFFFFF));
+        draw_text(rt, L"Open disk01.iso...", fmt_center_.get(), btn, rgba(0xFFFFFF));
         add_hit(collect_hits, btn, "open_iso_big", [this]() { prompt_open_iso(); });
     } else {
         switch (view_mode_) {
@@ -1730,44 +1525,44 @@ void EncartaApp::render_scene(ID2D1RenderTarget* rt, float w, float h, bool coll
     }
 }
 
-void EncartaApp::render_top_ribbon(ID2D1RenderTarget* rt, float w, bool collect_hits) {
-    rt->FillRectangle(D2D1::RectF(0, 0, w, kRibbonH), brush(rt, theme_.chrome_bg));
+void EncartaApp::render_top_ribbon(Canvas* rt, float w, bool collect_hits) {
+    rt->fill_rect(RectF(0, 0, w, kRibbonH), theme_.chrome_bg);
     // Signature Encarta antique gold accent hairline along bottom of ribbon
-    rt->DrawLine(D2D1::Point2F(0, kRibbonH - 1.0f), D2D1::Point2F(w, kRibbonH - 1.0f), brush(rt, theme_.border), 1.0f);
+    rt->draw_line(PointF(0, kRibbonH - 1.0f), PointF(w, kRibbonH - 1.0f), theme_.border, 1.0f);
 
     float x = 14.0f;
 
     // Sidebar toggle button
-    D2D1_RECT_F sb_btn = D2D1::RectF(x, 12, x + 32, 44);
+    RectF sb_btn = RectF(x, 12, x + 32, 44);
     draw_rounded_box(rt, sb_btn, 6.0f, is_hovered("btn_sb") ? theme_.chrome_elevated : rgba(0, 0));
-    draw_text(rt, L"\u2630", fmt_center_.Get(), sb_btn, theme_.chrome_text);
+    draw_text(rt, L"\u2630", fmt_center_.get(), sb_btn, theme_.chrome_text);
     add_hit(collect_hits, sb_btn, "btn_sb", [this]() {
         sidebar_open_ = !sidebar_open_;
         last_body_width_ = 0.0f;
-        InvalidateRect(hwnd_, nullptr, FALSE);
+        invalidate();
     });
     x += 40.0f;
 
     // Brand emblem ("ENCARTA '95")
-    D2D1_RECT_F brand_r = D2D1::RectF(x, 8, x + 195, 48);
+    RectF brand_r = RectF(x, 8, x + 195, 48);
     // Gold diamond monogram icon
-    D2D1_RECT_F badge = D2D1::RectF(x, 15, x + 26, 41);
+    RectF badge = RectF(x, 15, x + 26, 41);
     draw_rounded_box(rt, badge, 6.0f, theme_.accent_teal, theme_.accent_gold, 1.5f);
-    draw_text(rt, L"E", fmt_center_.Get(), badge, rgba(0xFFFFFF));
-    draw_text(rt, L"ENCARTA '95", fmt_brand_.Get(), D2D1::RectF(x + 34, 8, x + 195, 48), theme_.accent_gold);
+    draw_text(rt, L"E", fmt_center_.get(), badge, rgba(0xFFFFFF));
+    draw_text(rt, L"ENCARTA '95", fmt_brand_.get(), RectF(x + 34, 8, x + 195, 48), theme_.accent_gold);
     add_hit(collect_hits, brand_r, "btn_home_brand", [this]() {
         play_ui_click();
         view_mode_ = ViewMode::Home;
-        InvalidateRect(hwnd_, nullptr, FALSE);
+        invalidate();
     });
     x += 192.0f;
 
     // Back / Forward History buttons
     auto draw_nav_btn = [&](const std::string& id, const wchar_t* glyph, bool enabled, std::function<void()> cb) {
-        D2D1_RECT_F r = D2D1::RectF(x, 13, x + 30, 43);
+        RectF r = RectF(x, 13, x + 30, 43);
         draw_rounded_box(rt, r, 6.0f, (enabled && is_hovered(id)) ? theme_.chrome_elevated : rgba(0, 0),
                          enabled ? theme_.border : rgba(0, 0), 1.0f);
-        draw_text(rt, glyph, fmt_center_.Get(), r, enabled ? theme_.chrome_text : rgba(0x465265));
+        draw_text(rt, glyph, fmt_center_.get(), r, enabled ? theme_.chrome_text : rgba(0x465265));
         if (enabled) add_hit(collect_hits, r, id, std::move(cb));
         x += 34.0f;
     };
@@ -1778,11 +1573,11 @@ void EncartaApp::render_top_ribbon(ID2D1RenderTarget* rt, float w, bool collect_
     // Main View Tabs
     auto draw_tab = [&](const std::string& id, const wchar_t* label, float tw, ViewMode vm) {
         bool active = (view_mode_ == vm);
-        D2D1_RECT_F r = D2D1::RectF(x, 12, x + tw, 44);
-        D2D1_COLOR_F bg = active ? theme_.sidebar_active : (is_hovered(id) ? theme_.chrome_elevated : rgba(0, 0));
-        D2D1_COLOR_F brd = active ? (vm == ViewMode::MindMaze ? theme_.accent_gold : theme_.accent_teal) : rgba(0, 0);
+        RectF r = RectF(x, 12, x + tw, 44);
+        Color bg = active ? theme_.sidebar_active : (is_hovered(id) ? theme_.chrome_elevated : rgba(0, 0));
+        Color brd = active ? (vm == ViewMode::MindMaze ? theme_.accent_gold : theme_.accent_teal) : rgba(0, 0);
         draw_rounded_box(rt, r, 7.0f, bg, brd, 1.0f);
-        draw_text(rt, label, fmt_center_.Get(), r,
+        draw_text(rt, label, fmt_center_.get(), r,
                   active ? rgba(0xFFFFFF) : (vm == ViewMode::MindMaze ? theme_.accent_gold : theme_.chrome_muted));
         add_hit(collect_hits, r, id, [this, vm]() {
             play_ui_click();
@@ -1792,13 +1587,13 @@ void EncartaApp::render_top_ribbon(ID2D1RenderTarget* rt, float w, bool collect_
             } else if (vm == ViewMode::Dictionary) {
                 view_mode_ = ViewMode::Dictionary;
                 if (!dict_entry_.valid) dict_lookup("encyclopedia", dict_book_);
-                InvalidateRect(hwnd_, nullptr, FALSE);
+                invalidate();
             } else if (vm == ViewMode::InterActivities) {
                 view_mode_ = ViewMode::InterActivities;
                 ia_open_app(ia_app_);
             } else {
                 view_mode_ = vm;
-                InvalidateRect(hwnd_, nullptr, FALSE);
+                invalidate();
             }
         });
         x += tw + 2.0f;
@@ -1817,10 +1612,10 @@ void EncartaApp::render_top_ribbon(ID2D1RenderTarget* rt, float w, bool collect_
 
     // Right-aligned Remaster controls (Random, Visual Restoration 2x/1x, Theme Parchment/Dark, Open ISO)
     float rx = w - 14.0f;
-    auto draw_right_pill = [&](const std::string& id, const wchar_t* label, float pw, D2D1_COLOR_F accent, std::function<void()> cb) {
-        D2D1_RECT_F r = D2D1::RectF(rx - pw, 13, rx, 43);
+    auto draw_right_pill = [&](const std::string& id, const wchar_t* label, float pw, Color accent, std::function<void()> cb) {
+        RectF r = RectF(rx - pw, 13, rx, 43);
         draw_rounded_box(rt, r, 7.0f, is_hovered(id) ? theme_.chrome_elevated : rgba(0x161C26), accent, 1.0f);
-        draw_text(rt, label, fmt_center_.Get(), r, theme_.chrome_text);
+        draw_text(rt, label, fmt_center_.get(), r, theme_.chrome_text);
         add_hit(collect_hits, r, id, std::move(cb));
         rx -= (pw + 8.0f);
     };
@@ -1829,7 +1624,7 @@ void EncartaApp::render_top_ribbon(ID2D1RenderTarget* rt, float w, bool collect_
     draw_right_pill("btn_theme", dark_reading_ ? L"Theme: Dark" : L"Theme: Parchment", 126.0f, theme_.border, [this]() {
         dark_reading_ = !dark_reading_;
         theme_ = make_theme(dark_reading_);
-        InvalidateRect(hwnd_, nullptr, FALSE);
+        invalidate();
     });
     draw_right_pill("btn_upscale", remaster_2x_ ? L"Remaster 2x" : L"Original 1x", 104.0f,
                     remaster_2x_ ? theme_.accent_teal : theme_.accent_gold, [this]() {
@@ -1839,7 +1634,7 @@ void EncartaApp::render_top_ribbon(ID2D1RenderTarget* rt, float w, bool collect_
         if (mm_has_active_quest_ && (mm_phase_ == MindMazePhase::Exploring || mm_phase_ == MindMazePhase::Question)) {
             mm_rebuild_current_room();
         }
-        InvalidateRect(hwnd_, nullptr, FALSE);
+        invalidate();
     });
     if (rx - 78.0f > x) {
         draw_right_pill("btn_rand", L"Random", 70.0f, theme_.border, [this]() {
@@ -1849,59 +1644,59 @@ void EncartaApp::render_top_ribbon(ID2D1RenderTarget* rt, float w, bool collect_
     }
 }
 
-void EncartaApp::render_sidebar(ID2D1RenderTarget* rt, float x, float y, float w, float h, bool collect_hits) {
-    rt->FillRectangle(D2D1::RectF(x, y, x + w, y + h), brush(rt, theme_.sidebar_bg));
-    rt->DrawLine(D2D1::Point2F(x + w - 0.5f, y), D2D1::Point2F(x + w - 0.5f, y + h), brush(rt, theme_.border), 1.0f);
+void EncartaApp::render_sidebar(Canvas* rt, float x, float y, float w, float h, bool collect_hits) {
+    rt->fill_rect(RectF(x, y, x + w, y + h), theme_.sidebar_bg);
+    rt->draw_line(PointF(x + w - 0.5f, y), PointF(x + w - 0.5f, y + h), theme_.border, 1.0f);
 
     float py = y + 14.0f;
     float pad = 14.0f;
     float iw = w - pad * 2.0f;
 
     // Header: PINPOINTER + Title/Full-Text toggle
-    draw_text(rt, L"PINPOINTER", fmt_ui_small_.Get(), D2D1::RectF(x + pad, py, x + pad + 110, py + 22), theme_.accent_gold);
-    D2D1_RECT_F ft_btn = D2D1::RectF(x + w - pad - 102, py - 2, x + w - pad, py + 22);
+    draw_text(rt, L"PINPOINTER", fmt_ui_small_.get(), RectF(x + pad, py, x + pad + 110, py + 22), theme_.accent_gold);
+    RectF ft_btn = RectF(x + w - pad - 102, py - 2, x + w - pad, py + 22);
     draw_rounded_box(rt, ft_btn, 5.0f, full_text_mode_ ? theme_.sidebar_active : theme_.chrome_elevated,
                      full_text_mode_ ? theme_.accent_teal : theme_.border, 1.0f);
-    draw_text(rt, full_text_mode_ ? L"Full-Text: ON" : L"Title Search", fmt_center_.Get(), ft_btn, theme_.chrome_text);
+    draw_text(rt, full_text_mode_ ? L"Full-Text: ON" : L"Title Search", fmt_center_.get(), ft_btn, theme_.chrome_text);
     add_hit(collect_hits, ft_btn, "pin_ft_toggle", [this]() {
         full_text_mode_ = !full_text_mode_;
         refresh_pinpointer();
-        InvalidateRect(hwnd_, nullptr, FALSE);
+        invalidate();
     });
     py += 30.0f;
 
     // Search Input Box
-    D2D1_RECT_F sbox = D2D1::RectF(x + pad, py, x + pad + iw, py + 36);
+    RectF sbox = RectF(x + pad, py, x + pad + iw, py + 36);
     draw_rounded_box(rt, sbox, 8.0f, rgba(0x0D1117), search_focused_ ? theme_.accent_teal : theme_.border, search_focused_ ? 1.6f : 1.0f);
     std::wstring display_q = search_text_.empty()
         ? (search_focused_ ? L"" : L"Search 26,249 articles (Ctrl+F)...")
         : search_text_;
     if (search_focused_ && caret_visible_) display_q += L"|";
-    draw_text(rt, display_q, fmt_ui_.Get(), D2D1::RectF(sbox.left + 10, sbox.top, sbox.right - 28, sbox.bottom),
+    draw_text(rt, display_q, fmt_ui_.get(), RectF(sbox.left + 10, sbox.top, sbox.right - 28, sbox.bottom),
               search_text_.empty() && !search_focused_ ? theme_.chrome_muted : theme_.chrome_text);
     add_hit(collect_hits, sbox, "pin_search_box", [this]() {
         search_focused_ = true;
         caret_visible_ = true;
-        InvalidateRect(hwnd_, nullptr, FALSE);
+        invalidate();
     });
     if (!search_text_.empty()) {
-        D2D1_RECT_F clr = D2D1::RectF(sbox.right - 26, sbox.top + 4, sbox.right - 4, sbox.bottom - 4);
-        draw_text(rt, L"\u2715", fmt_center_.Get(), clr, theme_.chrome_muted);
+        RectF clr = RectF(sbox.right - 26, sbox.top + 4, sbox.right - 4, sbox.bottom - 4);
+        draw_text(rt, L"\u2715", fmt_center_.get(), clr, theme_.chrome_muted);
         add_hit(collect_hits, clr, "pin_clear", [this]() {
             search_text_.clear();
             refresh_pinpointer();
-            InvalidateRect(hwnd_, nullptr, FALSE);
+            invalidate();
         });
     }
     py += 44.0f;
 
     // Active Category Filter Chip
-    D2D1_RECT_F cat_chip = D2D1::RectF(x + pad, py, x + pad + iw, py + 28);
+    RectF cat_chip = RectF(x + pad, py, x + pad + iw, py + 28);
     bool has_cat = !active_cat_grp_.empty();
     draw_rounded_box(rt, cat_chip, 6.0f, has_cat ? theme_.sidebar_active : theme_.chrome_elevated,
                      has_cat ? theme_.accent_teal : theme_.border, 1.0f);
     std::wstring clabel = L"Filter: " + utf8_to_wide(active_cat_label_) + (has_cat ? L"  (\u2715)" : L"  \u25BE");
-    draw_text(rt, clabel, fmt_ui_small_.Get(), D2D1::RectF(cat_chip.left + 10, cat_chip.top, cat_chip.right - 8, cat_chip.bottom),
+    draw_text(rt, clabel, fmt_ui_small_.get(), RectF(cat_chip.left + 10, cat_chip.top, cat_chip.right - 8, cat_chip.bottom),
               has_cat ? rgba(0xFFFFFF) : theme_.chrome_muted);
     add_hit(collect_hits, cat_chip, "pin_cat_chip", [this]() {
         if (!active_cat_grp_.empty()) {
@@ -1911,7 +1706,7 @@ void EncartaApp::render_sidebar(ID2D1RenderTarget* rt, float x, float y, float w
         } else {
             view_mode_ = ViewMode::Categories;
         }
-        InvalidateRect(hwnd_, nullptr, FALSE);
+        invalidate();
     });
     py += 34.0f;
 
@@ -1926,14 +1721,14 @@ void EncartaApp::render_sidebar(ID2D1RenderTarget* rt, float x, float y, float w
     };
     float pw = (iw - 16.0f) / 5.0f;
     for (int i = 0; i < 5; ++i) {
-        D2D1_RECT_F pr = D2D1::RectF(x + pad + i * (pw + 4.0f), py, x + pad + i * (pw + 4.0f) + pw, py + 24);
+        RectF pr = RectF(x + pad + i * (pw + 4.0f), py, x + pad + i * (pw + 4.0f) + pw, py + 24);
         bool on = (active_media_filter_ == pills[i].f);
         draw_rounded_box(rt, pr, 5.0f, on ? theme_.accent_teal : theme_.chrome_elevated);
-        draw_text(rt, pills[i].lbl, fmt_center_.Get(), pr, on ? rgba(0xFFFFFF) : theme_.chrome_muted);
+        draw_text(rt, pills[i].lbl, fmt_center_.get(), pr, on ? rgba(0xFFFFFF) : theme_.chrome_muted);
         add_hit(collect_hits, pr, pills[i].id, [this, mf = pills[i].f]() {
             active_media_filter_ = mf;
             refresh_pinpointer();
-            InvalidateRect(hwnd_, nullptr, FALSE);
+            invalidate();
         });
     }
     py += 32.0f;
@@ -1941,9 +1736,9 @@ void EncartaApp::render_sidebar(ID2D1RenderTarget* rt, float x, float y, float w
     // Results count line
     wchar_t cnt_buf[64];
     std::swprintf(cnt_buf, 64, L"%zu matching articles", pinpointer_results_.size());
-    draw_text(rt, cnt_buf, fmt_ui_small_.Get(), D2D1::RectF(x + pad, py, x + pad + iw, py + 18), theme_.chrome_muted);
+    draw_text(rt, cnt_buf, fmt_ui_small_.get(), RectF(x + pad, py, x + pad + iw, py + 18), theme_.chrome_muted);
     py += 22.0f;
-    rt->DrawLine(D2D1::Point2F(x, py), D2D1::Point2F(x + w, py), brush(rt, theme_.border), 1.0f);
+    rt->draw_line(PointF(x, py), PointF(x + w, py), theme_.border, 1.0f);
     py += 2.0f;
 
     // Virtualized scrollable article list
@@ -1952,7 +1747,7 @@ void EncartaApp::render_sidebar(ID2D1RenderTarget* rt, float x, float y, float w
     float max_scroll = std::max(0.0f, pinpointer_results_.size() * row_h - list_h + 12.0f);
     sidebar_scroll_ = std::clamp(sidebar_scroll_, 0.0f, max_scroll);
 
-    rt->PushAxisAlignedClip(D2D1::RectF(x, py, x + w - 1, y + h), D2D1_ANTIALIAS_MODE_ALIASED);
+    rt->push_clip(RectF(x, py, x + w - 1, y + h), AntialiasMode::Aliased);
 
     size_t first_idx = static_cast<size_t>(std::max(0.0f, std::floor(sidebar_scroll_ / row_h)));
     size_t vis_count = static_cast<size_t>(std::ceil(list_h / row_h)) + 2;
@@ -1963,7 +1758,7 @@ void EncartaApp::render_sidebar(ID2D1RenderTarget* rt, float x, float y, float w
         if (!sum) continue;
 
         float ry = py + i * row_h - sidebar_scroll_;
-        D2D1_RECT_F rr = D2D1::RectF(x + 6, ry + 1, x + w - 8, ry + row_h - 1);
+        RectF rr = RectF(x + 6, ry + 1, x + w - 8, ry + row_h - 1);
         std::string rid = "pin_row_" + std::to_string(tid);
         bool selected = (has_article_ && view_mode_ == ViewMode::Article && current_article_.topic_id == tid);
 
@@ -1974,16 +1769,16 @@ void EncartaApp::render_sidebar(ID2D1RenderTarget* rt, float x, float y, float w
         }
 
         // Category color dot
-        D2D1_ELLIPSE dot = D2D1::Ellipse(D2D1::Point2F(rr.left + 12, (rr.top + rr.bottom) * 0.5f), 3.5f, 3.5f);
-        rt->FillEllipse(dot, brush(rt, category_color(sum->primary_cat)));
+        Ellipse dot = Ellipse(PointF(rr.left + 12, (rr.top + rr.bottom) * 0.5f), 3.5f, 3.5f);
+        rt->fill_ellipse(dot, category_color(sum->primary_cat));
 
         std::wstring wt = EncartaDatabase::cp1252_to_wide(sum->title);
-        draw_text(rt, wt, selected ? fmt_ui_bold_.Get() : fmt_ui_.Get(),
-                  D2D1::RectF(rr.left + 24, rr.top, rr.right - 8, rr.bottom),
+        draw_text(rt, wt, selected ? fmt_ui_bold_.get() : fmt_ui_.get(),
+                  RectF(rr.left + 24, rr.top, rr.right - 8, rr.bottom),
                   selected ? rgba(0xFFFFFF) : theme_.chrome_text);
 
         if (ry + row_h > py && ry < y + h) {
-            D2D1_RECT_F hit_r = D2D1::RectF(rr.left, std::max(py, rr.top), rr.right, std::min(y + h, rr.bottom));
+            RectF hit_r = RectF(rr.left, std::max(py, rr.top), rr.right, std::min(y + h, rr.bottom));
             add_hit(collect_hits, hit_r, rid, [this, tid]() {
                 play_ui_click();
                 search_focused_ = false;
@@ -1996,15 +1791,15 @@ void EncartaApp::render_sidebar(ID2D1RenderTarget* rt, float x, float y, float w
     if (max_scroll > 0.0f) {
         float thumb_h = std::max(28.0f, list_h * (list_h / (pinpointer_results_.size() * row_h)));
         float thumb_y = py + (sidebar_scroll_ / max_scroll) * (list_h - thumb_h);
-        draw_rounded_box(rt, D2D1::RectF(x + w - 6, thumb_y, x + w - 2, thumb_y + thumb_h), 2.0f, rgba(0x475569, 0.7f));
+        draw_rounded_box(rt, RectF(x + w - 6, thumb_y, x + w - 2, thumb_y + thumb_h), 2.0f, rgba(0x475569, 0.7f));
     }
 
-    rt->PopAxisAlignedClip();
+    rt->pop_clip();
 }
 
-void EncartaApp::render_home_view(ID2D1RenderTarget* rt, float x, float y, float w, float h, bool collect_hits) {
-    rt->FillRectangle(D2D1::RectF(x, y, x + w, y + h), brush(rt, theme_.page_bg));
-    rt->PushAxisAlignedClip(D2D1::RectF(x, y, x + w, y + h), D2D1_ANTIALIAS_MODE_ALIASED);
+void EncartaApp::render_home_view(Canvas* rt, float x, float y, float w, float h, bool collect_hits) {
+    rt->fill_rect(RectF(x, y, x + w, y + h), theme_.page_bg);
+    rt->push_clip(RectF(x, y, x + w, y + h), AntialiasMode::Aliased);
 
     float pad = 32.0f;
     float cw = std::min(1040.0f, w - pad * 2.0f);
@@ -2013,12 +1808,12 @@ void EncartaApp::render_home_view(ID2D1RenderTarget* rt, float x, float y, float
 
     // 1. Hero Showcase Card (Dark Obsidian Heritage + Authentic 1995 Cover Art!)
     float hero_h = 228.0f;
-    D2D1_RECT_F hero = D2D1::RectF(cx, cy, cx + cw, cy + hero_h);
+    RectF hero = RectF(cx, cy, cx + cw, cy + hero_h);
     draw_rounded_box(rt, hero, 14.0f, rgba(0x131922), theme_.accent_gold, 1.2f);
 
     float text_right = hero.right - 24.0f;
     if (!cover_key_.empty()) {
-        ComPtr<ID2D1Bitmap> bmp;
+        BitmapPtr bmp;
         auto git = gpu_bitmaps_.find(cover_key_);
         if (git != gpu_bitmaps_.end()) {
             bmp = git->second;
@@ -2026,52 +1821,52 @@ void EncartaApp::render_home_view(ID2D1RenderTarget* rt, float x, float y, float
             std::lock_guard<std::mutex> lock(img_mutex_);
             auto it = decoded_images_.find(cover_key_);
             if (it != decoded_images_.end()) {
-                bmp = create_d2d_bitmap(rt, it->second);
+                bmp = rt->create_bitmap(it->second);
                 if (bmp) gpu_bitmaps_[cover_key_] = bmp;
             }
         }
         if (bmp) {
-            D2D1_SIZE_F bs = bmp->GetSize();
+            SizeF bs = bmp->size();
             float img_h = hero_h - 24.0f;
             float img_w = img_h * (bs.width / std::max(1.0f, bs.height));
             if (img_w > cw * 0.38f) {
                 img_w = cw * 0.38f;
                 img_h = img_w * (bs.height / std::max(1.0f, bs.width));
             }
-            D2D1_RECT_F ir = D2D1::RectF(hero.right - img_w - 16.0f, hero.top + (hero_h - img_h) * 0.5f,
+            RectF ir = RectF(hero.right - img_w - 16.0f, hero.top + (hero_h - img_h) * 0.5f,
                                          hero.right - 16.0f, hero.top + (hero_h + img_h) * 0.5f);
-            rt->DrawBitmap(bmp.Get(), ir, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
-            rt->DrawRectangle(ir, brush(rt, rgba(0xDFAD52, 0.5f)), 1.0f);
+            rt->draw_bitmap(bmp.get(), ir, 1.0f);
+            rt->draw_rect(ir, rgba(0xDFAD52, 0.5f), 1.0f);
             text_right = ir.left - 24.0f;
         }
     }
 
-    draw_text(rt, L"MICROSOFT ENCARTA '95  \u00B7  NATIVE WINDOWS 11 REMASTER", fmt_ui_small_.Get(),
-              D2D1::RectF(hero.left + 28, hero.top + 22, text_right, hero.top + 42), theme_.accent_teal);
-    draw_text(rt, L"The Complete Multimedia Encyclopedia", fmt_title_.Get(),
-              D2D1::RectF(hero.left + 28, hero.top + 44, text_right, hero.top + 96), rgba(0xFAF7F0));
+    draw_text(rt, L"MICROSOFT ENCARTA '95  \u00B7  NATIVE WINDOWS 11 REMASTER", fmt_ui_small_.get(),
+              RectF(hero.left + 28, hero.top + 22, text_right, hero.top + 42), theme_.accent_teal);
+    draw_text(rt, L"The Complete Multimedia Encyclopedia", fmt_title_.get(),
+              RectF(hero.left + 28, hero.top + 44, text_right, hero.top + 96), rgba(0xFAF7F0));
 
     wchar_t stats[240];
     std::swprintf(stats, 240, L"%zu Articles  \u00B7  342 Atlas Maps  \u00B7  9,198 MindMaze Qs  \u00B7  8 InterActivities  \u00B7  AHD Dictionary",
                   db_.article_count());
-    draw_text(rt, stats, fmt_body_.Get(),
-              D2D1::RectF(hero.left + 28, hero.top + 100, text_right, hero.top + 148), rgba(0xB8C4D4));
+    draw_text(rt, stats, fmt_body_.get(),
+              RectF(hero.left + 28, hero.top + 100, text_right, hero.top + 148), rgba(0xB8C4D4));
 
     // Quick Hero CTA Buttons
     float hx = hero.left + 28.0f;
-    auto hero_cta = [&](const std::string& id, const wchar_t* lbl, float bw, D2D1_COLOR_F bg, D2D1_COLOR_F bg_h,
-                        D2D1_COLOR_F brd, D2D1_COLOR_F fg, std::function<void()> cb) {
+    auto hero_cta = [&](const std::string& id, const wchar_t* lbl, float bw, Color bg, Color bg_h,
+                        Color brd, Color fg, std::function<void()> cb) {
         if (hx + bw > text_right + 4.0f) return;
-        D2D1_RECT_F r = D2D1::RectF(hx, hero.bottom - 54, hx + bw, hero.bottom - 18);
+        RectF r = RectF(hx, hero.bottom - 54, hx + bw, hero.bottom - 18);
         draw_rounded_box(rt, r, 8.0f, is_hovered(id) ? bg_h : bg, brd, brd.a > 0.01f ? 1.0f : 0.0f);
-        draw_text(rt, lbl, fmt_center_.Get(), r, fg);
+        draw_text(rt, lbl, fmt_center_.get(), r, fg);
         add_hit(collect_hits, r, id, std::move(cb));
         hx = r.right + 8.0f;
     };
     hero_cta("home_mindmaze", L"\u2694 MindMaze", 112.0f, theme_.accent_gold, rgba(0xE8B960), theme_.accent_gold, rgba(0x11151C), [this]() {
         play_ui_click();
         view_mode_ = ViewMode::MindMaze;
-        InvalidateRect(hwnd_, nullptr, FALSE);
+        invalidate();
     });
     hero_cta("home_interact", L"8 InterActivities", 122.0f, theme_.accent_teal, theme_.accent_teal_hover, rgba(0, 0), rgba(0xFFFFFF), [this]() {
         play_ui_click();
@@ -2082,12 +1877,12 @@ void EncartaApp::render_home_view(ID2D1RenderTarget* rt, float x, float y, float
         play_ui_click();
         view_mode_ = ViewMode::Dictionary;
         if (!dict_entry_.valid) dict_lookup("encyclopedia", DictBook::Dictionary);
-        InvalidateRect(hwnd_, nullptr, FALSE);
+        invalidate();
     });
     hero_cta("home_atlas", L"World Atlas", 96.0f, rgba(0x1E2633), rgba(0x283344), theme_.accent_teal, rgba(0xE2F4F2), [this]() {
         play_ui_click();
         view_mode_ = ViewMode::Atlas;
-        InvalidateRect(hwnd_, nullptr, FALSE);
+        invalidate();
     });
     hero_cta("home_theme", L"\u266B '95 Theme", 98.0f, rgba(0x222938), theme_.accent_gold, theme_.accent_gold,
              is_hovered("home_theme") ? rgba(0x11151C) : theme_.accent_gold, [this]() {
@@ -2097,8 +1892,8 @@ void EncartaApp::render_home_view(ID2D1RenderTarget* rt, float x, float y, float
     cy += hero_h + 26.0f;
 
     // 2. Featured Classic Articles Strip
-    draw_text(rt, L"FEATURED 1995 ARTICLES", fmt_ui_small_.Get(),
-              D2D1::RectF(cx, cy, cx + 300, cy + 20), theme_.text_secondary);
+    draw_text(rt, L"FEATURED 1995 ARTICLES", fmt_ui_small_.get(),
+              RectF(cx, cy, cx + 300, cy + 20), theme_.text_secondary);
     cy += 26.0f;
 
     const char* featured[] = {
@@ -2111,10 +1906,10 @@ void EncartaApp::render_home_view(ID2D1RenderTarget* rt, float x, float y, float
         std::wstring label = utf8_to_wide(featured[i]);
         float pw = std::max(96.0f, static_cast<float>(label.size()) * 8.2f + 26.0f);
         if (fx + pw > cx + cw) { fx = cx; fy += 38.0f; }
-        D2D1_RECT_F pill = D2D1::RectF(fx, fy, fx + pw, fy + 30.0f);
+        RectF pill = RectF(fx, fy, fx + pw, fy + 30.0f);
         std::string hid = "feat_" + std::to_string(i);
         draw_rounded_box(rt, pill, 15.0f, is_hovered(hid) ? theme_.accent_teal : theme_.card_bg, theme_.card_border, 1.0f);
-        draw_text(rt, label, fmt_center_.Get(), pill, is_hovered(hid) ? rgba(0xFFFFFF) : theme_.text_primary);
+        draw_text(rt, label, fmt_center_.get(), pill, is_hovered(hid) ? rgba(0xFFFFFF) : theme_.text_primary);
         add_hit(collect_hits, pill, hid, [this, title = std::string(featured[i])]() {
             play_ui_click();
             uint32_t tid = db_.find_article_by_title(title);
@@ -2125,8 +1920,8 @@ void EncartaApp::render_home_view(ID2D1RenderTarget* rt, float x, float y, float
     cy = fy + 48.0f;
 
     // 3. Nine Subject Categories Grid (3x3)
-    draw_text(rt, L"EXPLORE BY SUBJECT AREA", fmt_ui_small_.Get(),
-              D2D1::RectF(cx, cy, cx + 300, cy + 20), theme_.text_secondary);
+    draw_text(rt, L"EXPLORE BY SUBJECT AREA", fmt_ui_small_.get(),
+              RectF(cx, cy, cx + 300, cy + 20), theme_.text_secondary);
     cy += 26.0f;
 
     const auto& cats = db_.top_categories();
@@ -2142,20 +1937,20 @@ void EncartaApp::render_home_view(ID2D1RenderTarget* rt, float x, float y, float
         float by = cy + row * (card_h + gap);
         if (by > y + h) break;
 
-        D2D1_RECT_F cr = D2D1::RectF(bx, by, bx + card_w, by + card_h);
+        RectF cr = RectF(bx, by, bx + card_w, by + card_h);
         std::string cid = "hcat_" + std::to_string(cats[i].cat_num);
-        D2D1_COLOR_F accent = category_color(cats[i].cat_num);
+        Color accent = category_color(cats[i].cat_num);
         draw_rounded_box(rt, cr, 10.0f, theme_.card_bg, is_hovered(cid) ? accent : theme_.card_border, is_hovered(cid) ? 1.8f : 1.0f);
 
         // Left vertical accent stripe
-        draw_rounded_box(rt, D2D1::RectF(cr.left + 8, cr.top + 12, cr.left + 13, cr.bottom - 12), 2.5f, accent);
+        draw_rounded_box(rt, RectF(cr.left + 8, cr.top + 12, cr.left + 13, cr.bottom - 12), 2.5f, accent);
 
-        draw_text(rt, EncartaDatabase::cp1252_to_wide(cats[i].title), fmt_ui_bold_.Get(),
-                  D2D1::RectF(cr.left + 24, cr.top + 14, cr.right - 12, cr.top + 38), theme_.text_primary);
+        draw_text(rt, EncartaDatabase::cp1252_to_wide(cats[i].title), fmt_ui_bold_.get(),
+                  RectF(cr.left + 24, cr.top + 14, cr.right - 12, cr.top + 38), theme_.text_primary);
         wchar_t sub[64];
         std::swprintf(sub, 64, L"%u articles  \u00B7  %zu topics", cats[i].item_count, db_.subcategories(cats[i].cat_num).size());
-        draw_text(rt, sub, fmt_ui_small_.Get(),
-                  D2D1::RectF(cr.left + 24, cr.top + 40, cr.right - 12, cr.bottom - 10), theme_.text_secondary);
+        draw_text(rt, sub, fmt_ui_small_.get(),
+                  RectF(cr.left + 24, cr.top + 40, cr.right - 12, cr.bottom - 10), theme_.text_secondary);
 
         add_hit(collect_hits, cr, cid, [this, gname = cats[i].grp_name, gtitle = cats[i].title, cnum = cats[i].cat_num]() {
             play_ui_click();
@@ -2164,18 +1959,18 @@ void EncartaApp::render_home_view(ID2D1RenderTarget* rt, float x, float y, float
             selected_cat_num_ = cnum;
             refresh_pinpointer();
             view_mode_ = ViewMode::Categories;
-            InvalidateRect(hwnd_, nullptr, FALSE);
+            invalidate();
         });
     }
 
-    rt->PopAxisAlignedClip();
+    rt->pop_clip();
 }
 
-void EncartaApp::render_article_view(ID2D1RenderTarget* rt, float x, float y, float w, float h, bool collect_hits) {
-    rt->FillRectangle(D2D1::RectF(x, y, x + w, y + h), brush(rt, theme_.page_bg));
+void EncartaApp::render_article_view(Canvas* rt, float x, float y, float w, float h, bool collect_hits) {
+    rt->fill_rect(RectF(x, y, x + w, y + h), theme_.page_bg);
     if (!has_article_) {
-        draw_text(rt, L"Select an article from the Pinpointer on the left.", fmt_h2_.Get(),
-                  D2D1::RectF(x + 40, y + 40, x + w - 40, y + 90), theme_.text_secondary);
+        draw_text(rt, L"Select an article from the Pinpointer on the left.", fmt_h2_.get(),
+                  RectF(x + 40, y + 40, x + w - 40, y + 90), theme_.text_secondary);
         return;
     }
 
@@ -2184,7 +1979,7 @@ void EncartaApp::render_article_view(ID2D1RenderTarget* rt, float x, float y, fl
 
     // 1. Softly draw authentic WTRMARK.DLL Category Watermark behind top-right of reading canvas!
     if (!watermark_key_.empty()) {
-        ComPtr<ID2D1Bitmap> wmbmp;
+        BitmapPtr wmbmp;
         auto git = gpu_bitmaps_.find(watermark_key_);
         if (git != gpu_bitmaps_.end()) {
             wmbmp = git->second;
@@ -2192,18 +1987,18 @@ void EncartaApp::render_article_view(ID2D1RenderTarget* rt, float x, float y, fl
             std::lock_guard<std::mutex> lock(img_mutex_);
             auto it = decoded_images_.find(watermark_key_);
             if (it != decoded_images_.end()) {
-                wmbmp = create_d2d_bitmap(rt, it->second);
+                wmbmp = rt->create_bitmap(it->second);
                 if (wmbmp) gpu_bitmaps_[watermark_key_] = wmbmp;
             }
         }
         if (wmbmp) {
-            D2D1_SIZE_F ws = wmbmp->GetSize();
+            SizeF ws = wmbmp->size();
             float scale = 0.85f;
             float ww = ws.width * scale;
             float wh = ws.height * scale;
-            D2D1_RECT_F wr = D2D1::RectF(x + body_pane_w - ww - 18.0f, y + 18.0f,
+            RectF wr = RectF(x + body_pane_w - ww - 18.0f, y + 18.0f,
                                          x + body_pane_w - 18.0f, y + 18.0f + wh);
-            rt->DrawBitmap(wmbmp.Get(), wr, theme_.watermark_opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+            rt->draw_bitmap(wmbmp.get(), wr, theme_.watermark_opacity);
         }
     }
 
@@ -2213,29 +2008,29 @@ void EncartaApp::render_article_view(ID2D1RenderTarget* rt, float x, float y, fl
     float col_w = std::min(740.0f, body_pane_w - margin_x * 2.0f);
 
     if (!current_article_.category_name.empty()) {
-        D2D1_COLOR_F cc = category_color(current_article_.primary_cat);
+        Color cc = category_color(current_article_.primary_cat);
         std::wstring cat_w = EncartaDatabase::cp1252_to_wide(current_article_.category_name);
         float bw = std::min(col_w, static_cast<float>(cat_w.size()) * 7.2f + 28.0f);
-        D2D1_RECT_F badge = D2D1::RectF(x + margin_x, y + 16, x + margin_x + bw, y + 38);
-        draw_rounded_box(rt, badge, 11.0f, D2D1::ColorF(cc.r, cc.g, cc.b, 0.16f), cc, 1.0f);
-        draw_text(rt, cat_w, fmt_ui_small_.Get(), D2D1::RectF(badge.left + 10, badge.top, badge.right - 8, badge.bottom), cc);
+        RectF badge = RectF(x + margin_x, y + 16, x + margin_x + bw, y + 38);
+        draw_rounded_box(rt, badge, 11.0f, Color(cc.r, cc.g, cc.b, 0.16f), cc, 1.0f);
+        draw_text(rt, cat_w, fmt_ui_small_.get(), RectF(badge.left + 10, badge.top, badge.right - 8, badge.bottom), cc);
     }
 
     if (mm_clue_return_active_) {
-        D2D1_RECT_F rbtn = D2D1::RectF(x + margin_x + col_w - 236.0f, y + 12.0f, x + margin_x + col_w, y + 40.0f);
+        RectF rbtn = RectF(x + margin_x + col_w - 236.0f, y + 12.0f, x + margin_x + col_w, y + 40.0f);
         draw_rounded_box(rt, rbtn, 7.0f, is_hovered("art_ret_mm") ? rgba(0xE8B960) : theme_.accent_gold);
-        draw_text(rt, L"\u2190 Return to MindMaze Question", fmt_center_.Get(), rbtn, rgba(0x11151C));
+        draw_text(rt, L"\u2190 Return to MindMaze Question", fmt_center_.get(), rbtn, rgba(0x11151C));
         add_hit(collect_hits, rbtn, "art_ret_mm", [this]() {
             play_ui_click();
             mm_clue_return_active_ = false;
             view_mode_ = ViewMode::MindMaze;
             mm_q_last_tick_ = std::chrono::steady_clock::now();
-            InvalidateRect(hwnd_, nullptr, FALSE);
+            invalidate();
         });
     } else if (db_.dictionary().is_available()) {
-        D2D1_RECT_F dbtn = D2D1::RectF(x + margin_x + col_w - 138.0f, y + 13.0f, x + margin_x + col_w, y + 38.0f);
+        RectF dbtn = RectF(x + margin_x + col_w - 138.0f, y + 13.0f, x + margin_x + col_w, y + 38.0f);
         draw_rounded_box(rt, dbtn, 7.0f, is_hovered("art_dict_btn") ? theme_.accent_teal : theme_.card_bg, theme_.accent_teal, 1.0f);
-        draw_text(rt, L"\U0001F4D6 Define Word", fmt_center_.Get(), dbtn, is_hovered("art_dict_btn") ? rgba(0xFFFFFF) : theme_.text_link);
+        draw_text(rt, L"\U0001F4D6 Define Word", fmt_center_.get(), dbtn, is_hovered("art_dict_btn") ? rgba(0xFFFFFF) : theme_.text_link);
         add_hit(collect_hits, dbtn, "art_dict_btn", [this]() {
             play_ui_click();
             std::string w = current_article_.title;
@@ -2243,29 +2038,25 @@ void EncartaApp::render_article_view(ID2D1RenderTarget* rt, float x, float y, fl
             if (sep != std::string::npos) w = w.substr(0, sep);
             view_mode_ = ViewMode::Dictionary;
             dict_lookup(w, DictBook::Dictionary);
-            InvalidateRect(hwnd_, nullptr, FALSE);
+            invalidate();
         });
     }
 
-    draw_text(rt, current_article_.wtitle, fmt_title_.Get(),
-              D2D1::RectF(x + margin_x, y + 42, x + margin_x + col_w, y + 90), theme_.text_heading);
-    rt->DrawLine(D2D1::Point2F(x + margin_x, y + hdr_h - 4.0f),
-                 D2D1::Point2F(x + margin_x + col_w, y + hdr_h - 4.0f),
-                 brush(rt, theme_.accent_gold), 1.6f);
+    draw_text(rt, current_article_.wtitle, fmt_title_.get(),
+              RectF(x + margin_x, y + 42, x + margin_x + col_w, y + 90), theme_.text_heading);
+    rt->draw_line(PointF(x + margin_x, y + hdr_h - 4.0f),
+                 PointF(x + margin_x + col_w, y + hdr_h - 4.0f),
+                 theme_.accent_gold, 1.6f);
 
     // 3. Scrollable Rich Article Body
-    article_body_viewport_ = D2D1::RectF(x, y + hdr_h, x + body_pane_w, y + h);
+    article_body_viewport_ = RectF(x, y + hdr_h, x + body_pane_w, y + h);
     rebuild_article_layouts(col_w);
 
     float view_h = article_body_viewport_.bottom - article_body_viewport_.top;
     float max_scroll = std::max(0.0f, article_total_h_ - view_h);
     article_scroll_ = std::clamp(article_scroll_, 0.0f, max_scroll);
 
-    rt->PushAxisAlignedClip(article_body_viewport_, D2D1_ANTIALIAS_MODE_ALIASED);
-
-    // Prepare link brush per-frame on this render target
-    ComPtr<ID2D1SolidColorBrush> link_brush;
-    rt->CreateSolidColorBrush(theme_.text_link, link_brush.GetAddressOf());
+    rt->push_clip(article_body_viewport_, AntialiasMode::Aliased);
 
     float text_x = x + margin_x;
     float base_y = article_body_viewport_.top + 14.0f - article_scroll_;
@@ -2277,34 +2068,32 @@ void EncartaApp::render_article_view(ID2D1RenderTarget* rt, float x, float y, fl
         if (py + pl.height < article_body_viewport_.top - 20.0f) continue;
         if (py > article_body_viewport_.bottom + 20.0f) break;
 
-        // Bind emerald-teal brush to every clickable hyperlink range inside this paragraph
-        if (link_brush) {
-            for (const auto& lk : pl.links) {
-                pl.layout->SetDrawingEffect(link_brush.Get(), DWRITE_TEXT_RANGE{lk.start, lk.length});
-            }
+        // Emerald-teal colour for every clickable hyperlink range (re-applied so theme changes show)
+        for (const auto& lk : pl.links) {
+            pl.layout->set_color(theme_.text_link, TextRange{lk.start, lk.length});
         }
 
         const auto& para = current_article_.paragraphs[i];
-        D2D1_COLOR_F col = para.is_heading ? theme_.text_heading : theme_.text_primary;
-        rt->DrawTextLayout(D2D1::Point2F(text_x, py), pl.layout.Get(), brush(rt, col), D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+        Color col = para.is_heading ? theme_.text_heading : theme_.text_primary;
+        rt->draw_layout(PointF(text_x, py), pl.layout.get(), col, true);
     }
 
     // Subtle body scrollbar
     if (max_scroll > 0.0f) {
         float thumb_h = std::max(32.0f, view_h * (view_h / std::max(1.0f, article_total_h_)));
         float thumb_y = article_body_viewport_.top + (article_scroll_ / max_scroll) * (view_h - thumb_h);
-        draw_rounded_box(rt, D2D1::RectF(x + body_pane_w - 7, thumb_y, x + body_pane_w - 2, thumb_y + thumb_h),
+        draw_rounded_box(rt, RectF(x + body_pane_w - 7, thumb_y, x + body_pane_w - 2, thumb_y + thumb_h),
                          2.5f, rgba(0x64748B, 0.45f));
     }
-    rt->PopAxisAlignedClip();
+    rt->pop_clip();
 
     // 4. Right Media, Outline & See Also Rail
     if (show_rail) {
         float rx = x + body_pane_w;
-        rt->FillRectangle(D2D1::RectF(rx, y, x + w, y + h), brush(rt, theme_.card_bg));
-        rt->DrawLine(D2D1::Point2F(rx + 0.5f, y), D2D1::Point2F(rx + 0.5f, y + h), brush(rt, theme_.card_border), 1.0f);
+        rt->fill_rect(RectF(rx, y, x + w, y + h), theme_.card_bg);
+        rt->draw_line(PointF(rx + 0.5f, y), PointF(rx + 0.5f, y + h), theme_.card_border, 1.0f);
 
-        rt->PushAxisAlignedClip(D2D1::RectF(rx, y, x + w, y + h), D2D1_ANTIALIAS_MODE_ALIASED);
+        rt->push_clip(RectF(rx, y, x + w, y + h), AntialiasMode::Aliased);
 
         float pad = 16.0f;
         float rw = kRailW - pad * 2.0f;
@@ -2315,7 +2104,7 @@ void EncartaApp::render_article_view(ID2D1RenderTarget* rt, float x, float y, fl
         if (!current_article_.media.empty()) {
             wchar_t mh[64];
             std::swprintf(mh, 64, L"MULTIMEDIA (%zu)", current_article_.media.size());
-            draw_text(rt, mh, fmt_ui_small_.Get(), D2D1::RectF(rx + pad, ry, rx + pad + rw, ry + 20), theme_.accent_teal);
+            draw_text(rt, mh, fmt_ui_small_.get(), RectF(rx + pad, ry, rx + pad + rw, ry + 20), theme_.accent_teal);
             ry += 26.0f;
 
             for (size_t i = 0; i < current_article_.media.size(); ++i) {
@@ -2325,7 +2114,7 @@ void EncartaApp::render_article_view(ID2D1RenderTarget* rt, float x, float y, fl
                 bool has_audio = !is_motion && !m.audio_stream.empty();
                 float card_h = has_image ? 206.0f : 72.0f;
 
-                D2D1_RECT_F cr = D2D1::RectF(rx + pad, ry, rx + pad + rw, ry + card_h);
+                RectF cr = RectF(rx + pad, ry, rx + pad + rw, ry + card_h);
                 bool visible = (cr.bottom > y - 120.0f && cr.top < y + h + 120.0f);
                 std::string mid = "media_card_" + std::to_string(i);
                 if (visible) {
@@ -2334,11 +2123,11 @@ void EncartaApp::render_article_view(ID2D1RenderTarget* rt, float x, float y, fl
 
                     float label_top = cr.top + 10.0f;
                     if (has_image) {
-                        D2D1_RECT_F img_box = D2D1::RectF(cr.left + 8, cr.top + 8, cr.right - 8, cr.top + 148);
+                        RectF img_box = RectF(cr.left + 8, cr.top + 8, cr.right - 8, cr.top + 148);
                         draw_rounded_box(rt, img_box, 6.0f, rgba(0x10141B));
 
                         std::string key = "card:" + m.r_id + ":" + (m.stream_name.empty() ? m.audio_stream : m.stream_name) + ":" + std::to_string(scale);
-                        ComPtr<ID2D1Bitmap> bmp;
+                        BitmapPtr bmp;
                         auto git = gpu_bitmaps_.find(key);
                         if (git != gpu_bitmaps_.end()) {
                             bmp = git->second;
@@ -2346,22 +2135,22 @@ void EncartaApp::render_article_view(ID2D1RenderTarget* rt, float x, float y, fl
                             std::lock_guard<std::mutex> lock(img_mutex_);
                             auto dit = decoded_images_.find(key);
                             if (dit != decoded_images_.end()) {
-                                bmp = create_d2d_bitmap(rt, dit->second);
+                                bmp = rt->create_bitmap(dit->second);
                                 if (bmp) gpu_bitmaps_[key] = bmp;
                             }
                         }
 
                         if (bmp) {
-                            D2D1_SIZE_F bs = bmp->GetSize();
+                            SizeF bs = bmp->size();
                             float bw = img_box.right - img_box.left;
                             float bh = img_box.bottom - img_box.top;
                             float s = std::min(bw / std::max(1.0f, bs.width), bh / std::max(1.0f, bs.height));
                             float dw = bs.width * s;
                             float dh = bs.height * s;
-                            D2D1_RECT_F dst = D2D1::RectF(
+                            RectF dst = RectF(
                                 img_box.left + (bw - dw) * 0.5f, img_box.top + (bh - dh) * 0.5f,
                                 img_box.left + (bw + dw) * 0.5f, img_box.top + (bh + dh) * 0.5f);
-                            rt->DrawBitmap(bmp.Get(), dst, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                            rt->draw_bitmap(bmp.get(), dst, 1.0f);
                         } else {
                             bool failed = false;
                             {
@@ -2370,42 +2159,42 @@ void EncartaApp::render_article_view(ID2D1RenderTarget* rt, float x, float y, fl
                             }
                             if (!failed) {
                                 enqueue_media_decode(key, m, false, scale, remaster_2x_, true);
-                                draw_text(rt, L"Loading preview...", fmt_center_.Get(), img_box, theme_.chrome_muted);
+                                draw_text(rt, L"Loading preview...", fmt_center_.get(), img_box, theme_.chrome_muted);
                             } else {
-                                draw_text(rt, media_kind_badge(m.kind, m.is_fractal), fmt_center_.Get(), img_box, theme_.chrome_muted);
+                                draw_text(rt, media_kind_badge(m.kind, m.is_fractal), fmt_center_.get(), img_box, theme_.chrome_muted);
                             }
                         }
                         if (is_motion) {
                             float cxp = (img_box.left + img_box.right) * 0.5f;
                             float cyp = (img_box.top + img_box.bottom) * 0.5f;
-                            D2D1_RECT_F pill = D2D1::RectF(cxp - 24, cyp - 16, cxp + 24, cyp + 16);
+                            RectF pill = RectF(cxp - 24, cyp - 16, cxp + 24, cyp + 16);
                             draw_rounded_box(rt, pill, 16.0f, rgba(0x0D1117, 0.80f), theme_.accent_gold, 1.4f);
-                            draw_text(rt, L"\u25B6", fmt_center_.Get(), pill, theme_.accent_gold);
+                            draw_text(rt, L"\u25B6", fmt_center_.get(), pill, theme_.accent_gold);
                         }
                         label_top = img_box.bottom + 6.0f;
                     }
 
                     // Media badge & title
-                    draw_text(rt, media_kind_badge(m.kind, m.is_fractal), fmt_ui_small_.Get(),
-                              D2D1::RectF(cr.left + 10, label_top, cr.right - 10, label_top + 16),
+                    draw_text(rt, media_kind_badge(m.kind, m.is_fractal), fmt_ui_small_.get(),
+                              RectF(cr.left + 10, label_top, cr.right - 10, label_top + 16),
                               is_motion ? theme_.accent_gold : theme_.accent_teal);
                     std::wstring mt = EncartaDatabase::cp1252_to_wide(m.title.empty() ? m.r_id : m.title);
-                    draw_text(rt, mt, fmt_ui_bold_.Get(),
-                              D2D1::RectF(cr.left + 10, label_top + 18, cr.right - ((has_audio || is_motion) ? 74.0f : 10.0f), cr.bottom - 6),
+                    draw_text(rt, mt, fmt_ui_bold_.get(),
+                              RectF(cr.left + 10, label_top + 18, cr.right - ((has_audio || is_motion) ? 74.0f : 10.0f), cr.bottom - 6),
                               theme_.text_primary);
 
                     if (is_motion) {
-                        D2D1_RECT_F pbtn = D2D1::RectF(cr.right - 68, label_top + 16, cr.right - 10, cr.bottom - 10);
+                        RectF pbtn = RectF(cr.right - 68, label_top + 16, cr.right - 10, cr.bottom - 10);
                         draw_rounded_box(rt, pbtn, 6.0f, theme_.accent_gold);
-                        draw_text(rt, L"\u25B6 Watch", fmt_center_.Get(), pbtn, rgba(0x11151C));
+                        draw_text(rt, L"\u25B6 Watch", fmt_center_.get(), pbtn, rgba(0x11151C));
                     } else if (has_audio) {
-                        D2D1_RECT_F pbtn = D2D1::RectF(cr.right - 64, label_top + 16, cr.right - 10, cr.bottom - 10);
+                        RectF pbtn = RectF(cr.right - 64, label_top + 16, cr.right - 10, cr.bottom - 10);
                         draw_rounded_box(rt, pbtn, 6.0f, theme_.accent_teal);
-                        draw_text(rt, L"\u25B6 Play", fmt_center_.Get(), pbtn, rgba(0xFFFFFF));
+                        draw_text(rt, L"\u25B6 Play", fmt_center_.get(), pbtn, rgba(0xFFFFFF));
                     }
 
                     if (cr.bottom > y && cr.top < y + h) {
-                        D2D1_RECT_F hr = D2D1::RectF(cr.left, std::max(y, cr.top), cr.right, std::min(y + h, cr.bottom));
+                        RectF hr = RectF(cr.left, std::max(y, cr.top), cr.right, std::min(y + h, cr.bottom));
                         add_hit(collect_hits, hr, mid, [this, m, is_motion, has_audio, has_image]() {
                             if (is_motion) {
                                 play_ui_click();
@@ -2426,20 +2215,20 @@ void EncartaApp::render_article_view(ID2D1RenderTarget* rt, float x, float y, fl
 
         // 4B. Article Outline
         if (!current_article_.outline.empty()) {
-            draw_text(rt, L"ARTICLE OUTLINE", fmt_ui_small_.Get(), D2D1::RectF(rx + pad, ry, rx + pad + rw, ry + 20), theme_.accent_gold);
+            draw_text(rt, L"ARTICLE OUTLINE", fmt_ui_small_.get(), RectF(rx + pad, ry, rx + pad + rw, ry + 20), theme_.accent_gold);
             ry += 24.0f;
             for (size_t i = 0; i < current_article_.outline.size(); ++i) {
                 const auto& o = current_article_.outline[i];
                 float indent = (o.level > 1) ? 14.0f : 0.0f;
-                D2D1_RECT_F orr = D2D1::RectF(rx + pad + indent, ry, rx + pad + rw, ry + 26);
+                RectF orr = RectF(rx + pad + indent, ry, rx + pad + rw, ry + 26);
                 std::string oid = "out_" + std::to_string(i);
                 if (is_hovered(oid)) draw_rounded_box(rt, orr, 5.0f, theme_.page_bg);
-                draw_text(rt, L"\u2022  " + o.heading, fmt_ui_.Get(), D2D1::RectF(orr.left + 4, orr.top, orr.right - 4, orr.bottom), theme_.text_primary);
+                draw_text(rt, L"\u2022  " + o.heading, fmt_ui_.get(), RectF(orr.left + 4, orr.top, orr.right - 4, orr.bottom), theme_.text_primary);
                 if (orr.bottom > y && orr.top < y + h) {
                     add_hit(collect_hits, orr, oid, [this, pidx = o.paragraph_index]() {
                         if (pidx < para_layouts_.size()) {
                             article_scroll_ = std::max(0.0f, para_layouts_[pidx].y_offset - 10.0f);
-                            InvalidateRect(hwnd_, nullptr, FALSE);
+                            invalidate();
                         }
                     });
                 }
@@ -2452,15 +2241,15 @@ void EncartaApp::render_article_view(ID2D1RenderTarget* rt, float x, float y, fl
         if (!current_article_.see_also.empty()) {
             wchar_t sh[64];
             std::swprintf(sh, 64, L"SEE ALSO (%zu)", current_article_.see_also.size());
-            draw_text(rt, sh, fmt_ui_small_.Get(), D2D1::RectF(rx + pad, ry, rx + pad + rw, ry + 20), theme_.accent_teal);
+            draw_text(rt, sh, fmt_ui_small_.get(), RectF(rx + pad, ry, rx + pad + rw, ry + 20), theme_.accent_teal);
             ry += 26.0f;
             for (size_t i = 0; i < current_article_.see_also.size() && i < 30; ++i) {
                 const auto& sa = current_article_.see_also[i];
-                D2D1_RECT_F sr = D2D1::RectF(rx + pad, ry, rx + pad + rw, ry + 26);
+                RectF sr = RectF(rx + pad, ry, rx + pad + rw, ry + 26);
                 std::string sid = "sa_" + std::to_string(i);
                 if (is_hovered(sid)) draw_rounded_box(rt, sr, 5.0f, theme_.page_bg);
-                draw_text(rt, L"\u2192  " + EncartaDatabase::cp1252_to_wide(sa.title), fmt_ui_.Get(),
-                          D2D1::RectF(sr.left + 6, sr.top, sr.right - 6, sr.bottom), theme_.text_link);
+                draw_text(rt, L"\u2192  " + EncartaDatabase::cp1252_to_wide(sa.title), fmt_ui_.get(),
+                          RectF(sr.left + 6, sr.top, sr.right - 6, sr.bottom), theme_.text_link);
                 if (sr.bottom > y && sr.top < y + h && sa.topic_id != 0xFFFFFFFFu) {
                     add_hit(collect_hits, sr, sid, [this, tid = sa.topic_id]() {
                         play_ui_click();
@@ -2473,16 +2262,16 @@ void EncartaApp::render_article_view(ID2D1RenderTarget* rt, float x, float y, fl
 
         float rail_content_h = (ry + rail_scroll_) - y + 32.0f;
         rail_scroll_ = std::clamp(rail_scroll_, 0.0f, std::max(0.0f, rail_content_h - h));
-        rt->PopAxisAlignedClip();
+        rt->pop_clip();
     }
 }
 
-void EncartaApp::render_gallery_view(ID2D1RenderTarget* rt, float x, float y, float w, float h, bool collect_hits) {
-    rt->FillRectangle(D2D1::RectF(x, y, x + w, y + h), brush(rt, theme_.page_bg));
+void EncartaApp::render_gallery_view(Canvas* rt, float x, float y, float w, float h, bool collect_hits) {
+    rt->fill_rect(RectF(x, y, x + w, y + h), theme_.page_bg);
 
     float pad = 26.0f;
     float hy = y + 18.0f;
-    draw_text(rt, L"Encarta '95 Media Gallery", fmt_title_.Get(), D2D1::RectF(x + pad, hy, x + 500, hy + 44), theme_.text_heading);
+    draw_text(rt, L"Encarta '95 Media Gallery", fmt_title_.get(), RectF(x + pad, hy, x + 500, hy + 44), theme_.text_heading);
 
     // Filter pills
     wchar_t all_lbl[48];
@@ -2499,14 +2288,14 @@ void EncartaApp::render_gallery_view(ID2D1RenderTarget* rt, float x, float y, fl
     float py = hy + 52.0f;
     for (int i = 0; i < 5; ++i) {
         float pw = (i == 0) ? 106.0f : 98.0f;
-        D2D1_RECT_F pr = D2D1::RectF(px, py, px + pw, py + 28);
+        RectF pr = RectF(px, py, px + pw, py + 28);
         bool on = (gallery_filter_ == gpills[i].k);
         draw_rounded_box(rt, pr, 14.0f, on ? theme_.accent_teal : theme_.card_bg, theme_.card_border, 1.0f);
-        draw_text(rt, gpills[i].lbl, fmt_center_.Get(), pr, on ? rgba(0xFFFFFF) : theme_.text_primary);
+        draw_text(rt, gpills[i].lbl, fmt_center_.get(), pr, on ? rgba(0xFFFFFF) : theme_.text_primary);
         add_hit(collect_hits, pr, gpills[i].id, [this, k = gpills[i].k]() {
             gallery_filter_ = k;
             refresh_gallery();
-            InvalidateRect(hwnd_, nullptr, FALSE);
+            invalidate();
         });
         px += pw + 8.0f;
     }
@@ -2523,7 +2312,7 @@ void EncartaApp::render_gallery_view(ID2D1RenderTarget* rt, float x, float y, fl
     float max_scroll = std::max(0.0f, total_rows * (ch + gap) - grid_h + 24.0f);
     gallery_scroll_ = std::clamp(gallery_scroll_, 0.0f, max_scroll);
 
-    rt->PushAxisAlignedClip(D2D1::RectF(x, grid_y, x + w, y + h), D2D1_ANTIALIAS_MODE_ALIASED);
+    rt->push_clip(RectF(x, grid_y, x + w, y + h), AntialiasMode::Aliased);
 
     for (size_t i = 0; i < gallery_results_.size(); ++i) {
         int col = static_cast<int>(i) % cols;
@@ -2534,15 +2323,15 @@ void EncartaApp::render_gallery_view(ID2D1RenderTarget* rt, float x, float y, fl
         if (by > y + h) break;
 
         const auto& ge = db_.gallery_entries()[gallery_results_[i]];
-        D2D1_RECT_F cr = D2D1::RectF(bx, by, bx + cw, by + ch);
+        RectF cr = RectF(bx, by, bx + cw, by + ch);
         std::string gid = "gal_item_" + std::to_string(i);
         draw_rounded_box(rt, cr, 10.0f, theme_.card_bg, is_hovered(gid) ? theme_.accent_teal : theme_.card_border, is_hovered(gid) ? 1.8f : 1.0f);
 
-        D2D1_RECT_F thumb_r = D2D1::RectF(cr.left + 8, cr.top + 8, cr.right - 8, cr.top + 128);
+        RectF thumb_r = RectF(cr.left + 8, cr.top + 8, cr.right - 8, cr.top + 128);
         draw_rounded_box(rt, thumb_r, 6.0f, rgba(0x10141B));
 
         std::string key = "gthumb:" + ge.r_id;
-        ComPtr<ID2D1Bitmap> bmp;
+        BitmapPtr bmp;
         auto git = gpu_bitmaps_.find(key);
         if (git != gpu_bitmaps_.end()) {
             bmp = git->second;
@@ -2561,25 +2350,25 @@ void EncartaApp::render_gallery_view(ID2D1RenderTarget* rt, float x, float y, fl
                         }
                     }
                 }
-                bmp = create_d2d_bitmap(rt, dit->second);
+                bmp = rt->create_bitmap(dit->second);
                 if (bmp) gpu_bitmaps_[key] = bmp;
             }
         }
         bool is_motion_card = (ge.kind == MediaKind::Video || ge.kind == MediaKind::Animation);
         if (bmp) {
-            D2D1_SIZE_F bs = bmp->GetSize();
+            SizeF bs = bmp->size();
             float s = std::min((thumb_r.right - thumb_r.left) / std::max(1.0f, bs.width),
                                (thumb_r.bottom - thumb_r.top) / std::max(1.0f, bs.height));
             float dw = bs.width * s, dh = bs.height * s;
             float ox = thumb_r.left + ((thumb_r.right - thumb_r.left) - dw) * 0.5f;
             float oy = thumb_r.top + ((thumb_r.bottom - thumb_r.top) - dh) * 0.5f;
-            rt->DrawBitmap(bmp.Get(), D2D1::RectF(ox, oy, ox + dw, oy + dh), 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+            rt->draw_bitmap(bmp.get(), RectF(ox, oy, ox + dw, oy + dh), 1.0f);
             if (is_motion_card) {
                 float cxp = (thumb_r.left + thumb_r.right) * 0.5f;
                 float cyp = (thumb_r.top + thumb_r.bottom) * 0.5f;
-                D2D1_RECT_F pill = D2D1::RectF(cxp - 22, cyp - 15, cxp + 22, cyp + 15);
+                RectF pill = RectF(cxp - 22, cyp - 15, cxp + 22, cyp + 15);
                 draw_rounded_box(rt, pill, 15.0f, rgba(0x0D1117, 0.80f), theme_.accent_gold, 1.3f);
-                draw_text(rt, L"\u25B6", fmt_center_.Get(), pill, theme_.accent_gold);
+                draw_text(rt, L"\u25B6", fmt_center_.get(), pill, theme_.accent_gold);
             }
         } else {
             // Dynamically enqueue visible gallery preview at ANY scroll position (including live AVI/MMM first frames!)
@@ -2594,22 +2383,22 @@ void EncartaApp::render_gallery_view(ID2D1RenderTarget* rt, float x, float y, fl
             }
             if (has_img_preview && !failed) {
                 enqueue_media_decode(key, mr, true, 1, false, false);
-                draw_text(rt, L"Loading preview...", fmt_center_.Get(), thumb_r, theme_.chrome_muted);
+                draw_text(rt, L"Loading preview...", fmt_center_.get(), thumb_r, theme_.chrome_muted);
             } else {
                 const wchar_t* icon = (ge.kind == MediaKind::Audio || ge.kind == MediaKind::Midi) ? L"\u266B  AUDIO"
                                     : (ge.kind == MediaKind::Video || ge.kind == MediaKind::Animation) ? L"\u25B6  VIDEO"
                                     : media_kind_badge(ge.kind, true);
-                draw_text(rt, icon, fmt_center_.Get(), thumb_r,
+                draw_text(rt, icon, fmt_center_.get(), thumb_r,
                           (ge.kind == MediaKind::Audio || ge.kind == MediaKind::Midi) ? theme_.accent_gold : theme_.chrome_muted);
             }
         }
 
-        draw_text(rt, EncartaDatabase::cp1252_to_wide(ge.title), fmt_ui_bold_.Get(),
-                  D2D1::RectF(cr.left + 10, thumb_r.bottom + 6, cr.right - 10, thumb_r.bottom + 28), theme_.text_primary);
+        draw_text(rt, EncartaDatabase::cp1252_to_wide(ge.title), fmt_ui_bold_.get(),
+                  RectF(cr.left + 10, thumb_r.bottom + 6, cr.right - 10, thumb_r.bottom + 28), theme_.text_primary);
         draw_text(rt, EncartaDatabase::cp1252_to_wide(ge.article_title.empty() ? ge.type_code : ge.article_title),
-                  fmt_ui_small_.Get(), D2D1::RectF(cr.left + 10, thumb_r.bottom + 30, cr.right - 10, cr.bottom - 6), theme_.text_secondary);
+                  fmt_ui_small_.get(), RectF(cr.left + 10, thumb_r.bottom + 30, cr.right - 10, cr.bottom - 6), theme_.text_secondary);
 
-        D2D1_RECT_F hr = D2D1::RectF(cr.left, std::max(grid_y, cr.top), cr.right, std::min(y + h, cr.bottom));
+        RectF hr = RectF(cr.left, std::max(grid_y, cr.top), cr.right, std::min(y + h, cr.bottom));
         add_hit(collect_hits, hr, gid, [this, ge]() {
             MediaRef mr;
             db_.resolve_media_ref(ge.r_id, ge.title, 0, mr);
@@ -2627,15 +2416,15 @@ void EncartaApp::render_gallery_view(ID2D1RenderTarget* rt, float x, float y, fl
             }
         });
     }
-    rt->PopAxisAlignedClip();
+    rt->pop_clip();
 }
 
-void EncartaApp::render_categories_view(ID2D1RenderTarget* rt, float x, float y, float w, float h, bool collect_hits) {
-    rt->FillRectangle(D2D1::RectF(x, y, x + w, y + h), brush(rt, theme_.page_bg));
+void EncartaApp::render_categories_view(Canvas* rt, float x, float y, float w, float h, bool collect_hits) {
+    rt->fill_rect(RectF(x, y, x + w, y + h), theme_.page_bg);
 
     float pad = 28.0f;
-    draw_text(rt, L"Subject Categories & 93 Subtopics", fmt_title_.Get(),
-              D2D1::RectF(x + pad, y + 18, x + w - pad, y + 62), theme_.text_heading);
+    draw_text(rt, L"Subject Categories & 93 Subtopics", fmt_title_.get(),
+              RectF(x + pad, y + 18, x + w - pad, y + 62), theme_.text_heading);
 
     float top_y = y + 74.0f;
     float left_w = std::min(320.0f, w * 0.38f);
@@ -2645,17 +2434,17 @@ void EncartaApp::render_categories_view(ID2D1RenderTarget* rt, float x, float y,
     float ly = top_y;
     for (const auto& c : cats) {
         bool sel = (selected_cat_num_ == c.cat_num);
-        D2D1_RECT_F r = D2D1::RectF(x + pad, ly, x + pad + left_w, ly + 46);
+        RectF r = RectF(x + pad, ly, x + pad + left_w, ly + 46);
         std::string cid = "cat_main_" + std::to_string(c.cat_num);
-        D2D1_COLOR_F cc = category_color(c.cat_num);
-        draw_rounded_box(rt, r, 8.0f, sel ? D2D1::ColorF(cc.r, cc.g, cc.b, 0.16f) : theme_.card_bg,
+        Color cc = category_color(c.cat_num);
+        draw_rounded_box(rt, r, 8.0f, sel ? Color(cc.r, cc.g, cc.b, 0.16f) : theme_.card_bg,
                          sel || is_hovered(cid) ? cc : theme_.card_border, sel ? 1.8f : 1.0f);
-        draw_rounded_box(rt, D2D1::RectF(r.left + 8, r.top + 10, r.left + 12, r.bottom - 10), 2.0f, cc);
-        draw_text(rt, EncartaDatabase::cp1252_to_wide(c.title), fmt_ui_bold_.Get(),
-                  D2D1::RectF(r.left + 20, r.top + 4, r.right - 66, r.bottom - 4), theme_.text_primary);
+        draw_rounded_box(rt, RectF(r.left + 8, r.top + 10, r.left + 12, r.bottom - 10), 2.0f, cc);
+        draw_text(rt, EncartaDatabase::cp1252_to_wide(c.title), fmt_ui_bold_.get(),
+                  RectF(r.left + 20, r.top + 4, r.right - 66, r.bottom - 4), theme_.text_primary);
         wchar_t cnt[32];
         std::swprintf(cnt, 32, L"%u", c.item_count);
-        draw_text(rt, cnt, fmt_center_.Get(), D2D1::RectF(r.right - 60, r.top, r.right - 8, r.bottom), theme_.text_secondary);
+        draw_text(rt, cnt, fmt_center_.get(), RectF(r.right - 60, r.top, r.right - 8, r.bottom), theme_.text_secondary);
 
         add_hit(collect_hits, r, cid, [this, c]() {
             play_ui_click();
@@ -2663,7 +2452,7 @@ void EncartaApp::render_categories_view(ID2D1RenderTarget* rt, float x, float y,
             active_cat_grp_ = c.grp_name;
             active_cat_label_ = c.title;
             refresh_pinpointer();
-            InvalidateRect(hwnd_, nullptr, FALSE);
+            invalidate();
         });
         ly += 54.0f;
     }
@@ -2672,7 +2461,7 @@ void EncartaApp::render_categories_view(ID2D1RenderTarget* rt, float x, float y,
     float rx = x + pad + left_w + 24.0f;
     float rw = std::max(200.0f, (x + w - pad) - rx);
     const auto& subs = db_.subcategories(selected_cat_num_);
-    D2D1_COLOR_F cc = category_color(selected_cat_num_);
+    Color cc = category_color(selected_cat_num_);
 
     int cols = (rw >= 520.0f) ? 2 : 1;
     float gap = 12.0f;
@@ -2686,16 +2475,16 @@ void EncartaApp::render_categories_view(ID2D1RenderTarget* rt, float x, float y,
         float sy = top_y + row * (sh + gap);
         if (sy + sh > y + h) break;
 
-        D2D1_RECT_F sr = D2D1::RectF(sx, sy, sx + sw, sy + sh);
+        RectF sr = RectF(sx, sy, sx + sw, sy + sh);
         std::string sid = "subcat_" + std::to_string(i);
         bool active = (active_cat_grp_ == subs[i].grp_name);
-        draw_rounded_box(rt, sr, 9.0f, active ? D2D1::ColorF(cc.r, cc.g, cc.b, 0.16f) : theme_.card_bg,
+        draw_rounded_box(rt, sr, 9.0f, active ? Color(cc.r, cc.g, cc.b, 0.16f) : theme_.card_bg,
                          active || is_hovered(sid) ? cc : theme_.card_border, active ? 1.8f : 1.0f);
-        draw_text(rt, EncartaDatabase::cp1252_to_wide(subs[i].title), fmt_ui_bold_.Get(),
-                  D2D1::RectF(sr.left + 14, sr.top + 8, sr.right - 14, sr.top + 30), theme_.text_primary);
+        draw_text(rt, EncartaDatabase::cp1252_to_wide(subs[i].title), fmt_ui_bold_.get(),
+                  RectF(sr.left + 14, sr.top + 8, sr.right - 14, sr.top + 30), theme_.text_primary);
         wchar_t sc[48];
         std::swprintf(sc, 48, L"%u articles  \u2014  click to browse in Pinpointer", subs[i].item_count);
-        draw_text(rt, sc, fmt_ui_small_.Get(), D2D1::RectF(sr.left + 14, sr.top + 32, sr.right - 14, sr.bottom - 6), theme_.text_secondary);
+        draw_text(rt, sc, fmt_ui_small_.get(), RectF(sr.left + 14, sr.top + 32, sr.right - 14, sr.bottom - 6), theme_.text_secondary);
 
         add_hit(collect_hits, sr, sid, [this, g = subs[i]]() {
             play_ui_click();
@@ -2706,53 +2495,53 @@ void EncartaApp::render_categories_view(ID2D1RenderTarget* rt, float x, float y,
             if (!pinpointer_results_.empty()) {
                 navigate_to_article(pinpointer_results_[0], true);
             } else {
-                InvalidateRect(hwnd_, nullptr, FALSE);
+                invalidate();
             }
         });
     }
 }
 
-void EncartaApp::render_audio_bar(ID2D1RenderTarget* rt, float w, float h, bool collect_hits) {
+void EncartaApp::render_audio_bar(Canvas* rt, float w, float h, bool collect_hits) {
     float by = h - kAudioBarH;
-    rt->FillRectangle(D2D1::RectF(0, by, w, h), brush(rt, rgba(0x111722)));
-    rt->DrawLine(D2D1::Point2F(0, by), D2D1::Point2F(w, by), brush(rt, theme_.accent_teal), 1.5f);
+    rt->fill_rect(RectF(0, by, w, h), rgba(0x111722));
+    rt->draw_line(PointF(0, by), PointF(w, by), theme_.accent_teal, 1.5f);
 
     // Play/Pause + Stop buttons
-    D2D1_RECT_F pp = D2D1::RectF(18, by + 12, 86, by + 44);
+    RectF pp = RectF(18, by + 12, 86, by + 44);
     draw_rounded_box(rt, pp, 7.0f, theme_.accent_teal);
-    draw_text(rt, audio_.is_paused() ? L"\u25B6 Play" : L"\u23F8 Pause", fmt_center_.Get(), pp, rgba(0xFFFFFF));
-    add_hit(collect_hits, pp, "aud_pp", [this]() { audio_.toggle_pause(); InvalidateRect(hwnd_, nullptr, FALSE); });
+    draw_text(rt, audio_.is_paused() ? L"\u25B6 Play" : L"\u23F8 Pause", fmt_center_.get(), pp, rgba(0xFFFFFF));
+    add_hit(collect_hits, pp, "aud_pp", [this]() { audio_.toggle_pause(); invalidate(); });
 
-    D2D1_RECT_F st = D2D1::RectF(94, by + 12, 150, by + 44);
+    RectF st = RectF(94, by + 12, 150, by + 44);
     draw_rounded_box(rt, st, 7.0f, theme_.chrome_elevated, theme_.border, 1.0f);
-    draw_text(rt, L"\u25A0 Stop", fmt_center_.Get(), st, theme_.chrome_text);
-    add_hit(collect_hits, st, "aud_stop", [this]() { audio_.stop(); InvalidateRect(hwnd_, nullptr, FALSE); });
+    draw_text(rt, L"\u25A0 Stop", fmt_center_.get(), st, theme_.chrome_text);
+    add_hit(collect_hits, st, "aud_stop", [this]() { audio_.stop(); invalidate(); });
 
     std::wstring badge = audio_.is_midi() ? L"MIDI" : L"MS-ADPCM 22kHz";
     std::wstring title = EncartaDatabase::cp1252_to_wide(audio_.current_title());
-    draw_text(rt, badge + L"  \u00B7  " + title, fmt_ui_bold_.Get(),
-              D2D1::RectF(168, by + 6, w - 160, by + 30), theme_.chrome_text);
+    draw_text(rt, badge + L"  \u00B7  " + title, fmt_ui_bold_.get(),
+              RectF(168, by + 6, w - 160, by + 30), theme_.chrome_text);
 
     // Progress track
     double dur = std::max(0.01, audio_.duration_seconds());
     double pos = std::clamp(audio_.position_seconds(), 0.0, dur);
     float frac = static_cast<float>(pos / dur);
     float bar_l = 168.0f, bar_r = w - 160.0f;
-    draw_rounded_box(rt, D2D1::RectF(bar_l, by + 36, bar_r, by + 42), 3.0f, rgba(0x283242));
-    draw_rounded_box(rt, D2D1::RectF(bar_l, by + 36, bar_l + (bar_r - bar_l) * frac, by + 42), 3.0f, theme_.accent_gold);
+    draw_rounded_box(rt, RectF(bar_l, by + 36, bar_r, by + 42), 3.0f, rgba(0x283242));
+    draw_rounded_box(rt, RectF(bar_l, by + 36, bar_l + (bar_r - bar_l) * frac, by + 42), 3.0f, theme_.accent_gold);
 
     std::wstring time_s = format_mmss(pos) + L" / " + format_mmss(dur);
-    draw_text(rt, time_s, fmt_center_.Get(), D2D1::RectF(w - 150, by + 10, w - 16, by + 46), theme_.chrome_muted);
+    draw_text(rt, time_s, fmt_center_.get(), RectF(w - 150, by + 10, w - 16, by + 46), theme_.chrome_muted);
 }
 
-void EncartaApp::render_lightbox(ID2D1RenderTarget* rt, float w, float h, bool collect_hits) {
+void EncartaApp::render_lightbox(Canvas* rt, float w, float h, bool collect_hits) {
     // Modal dark glass backdrop (absorbs clicks outside card to close)
-    D2D1_RECT_F full = D2D1::RectF(0, 0, w, h);
-    rt->FillRectangle(full, brush(rt, rgba(0x070A10, 0.84f)));
+    RectF full = RectF(0, 0, w, h);
+    rt->fill_rect(full, rgba(0x070A10, 0.84f));
 
     float mw = std::min(1060.0f, w - 72.0f);
     float mh = std::min(780.0f, h - 64.0f);
-    D2D1_RECT_F modal = D2D1::RectF((w - mw) * 0.5f, (h - mh) * 0.5f, (w + mw) * 0.5f, (h + mh) * 0.5f);
+    RectF modal = RectF((w - mw) * 0.5f, (h - mh) * 0.5f, (w + mw) * 0.5f, (h + mh) * 0.5f);
 
     // Clicking backdrop closes lightbox (register backdrop hit BEFORE modal interior hits)
     add_hit(collect_hits, full, "lb_backdrop", [this]() { close_lightbox(); });
@@ -2762,18 +2551,18 @@ void EncartaApp::render_lightbox(ID2D1RenderTarget* rt, float w, float h, bool c
 
     // Header bar
     std::wstring title = EncartaDatabase::cp1252_to_wide(lightbox_ref_.title.empty() ? lightbox_ref_.r_id : lightbox_ref_.title);
-    draw_text(rt, title, fmt_h2_.Get(), D2D1::RectF(modal.left + 22, modal.top + 14, modal.right - 220, modal.top + 44), rgba(0xFAF7F0));
+    draw_text(rt, title, fmt_h2_.get(), RectF(modal.left + 22, modal.top + 14, modal.right - 220, modal.top + 44), rgba(0xFAF7F0));
 
     // Close button
-    D2D1_RECT_F cls = D2D1::RectF(modal.right - 46, modal.top + 12, modal.right - 14, modal.top + 42);
+    RectF cls = RectF(modal.right - 46, modal.top + 12, modal.right - 14, modal.top + 42);
     draw_rounded_box(rt, cls, 6.0f, is_hovered("lb_close") ? theme_.accent_crimson : rgba(0x232B3A));
-    draw_text(rt, L"\u2715", fmt_center_.Get(), cls, rgba(0xFFFFFF));
+    draw_text(rt, L"\u2715", fmt_center_.get(), cls, rgba(0xFFFFFF));
     add_hit(collect_hits, cls, "lb_close", [this]() { close_lightbox(); });
 
     // Restoration info badge
-    D2D1_RECT_F rbadge = D2D1::RectF(modal.right - 210, modal.top + 14, modal.right - 56, modal.top + 40);
+    RectF rbadge = RectF(modal.right - 210, modal.top + 14, modal.right - 56, modal.top + 40);
     draw_rounded_box(rt, rbadge, 13.0f, theme_.sidebar_active, theme_.accent_teal, 1.0f);
-    draw_text(rt, remaster_2x_ ? L"2x Restored 24-Bit" : L"1x Original 24-Bit", fmt_center_.Get(), rbadge, rgba(0xFFFFFF));
+    draw_text(rt, remaster_2x_ ? L"2x Restored 24-Bit" : L"1x Original 24-Bit", fmt_center_.get(), rbadge, rgba(0xFFFFFF));
     add_hit(collect_hits, rbadge, "lb_toggle_res", [this]() {
         remaster_2x_ = !remaster_2x_;
         open_lightbox(lightbox_ref_, lightbox_article_id_);
@@ -2781,10 +2570,10 @@ void EncartaApp::render_lightbox(ID2D1RenderTarget* rt, float w, float h, bool c
 
     // Image stage
     float cap_h = 138.0f;
-    D2D1_RECT_F stage = D2D1::RectF(modal.left + 20, modal.top + 54, modal.right - 20, modal.bottom - cap_h);
+    RectF stage = RectF(modal.left + 20, modal.top + 54, modal.right - 20, modal.bottom - cap_h);
     draw_rounded_box(rt, stage, 10.0f, rgba(0x0B0E14), theme_.border, 1.0f);
 
-    ComPtr<ID2D1Bitmap> bmp;
+    BitmapPtr bmp;
     auto git = gpu_bitmaps_.find(lightbox_img_key_);
     if (git != gpu_bitmaps_.end()) {
         bmp = git->second;
@@ -2792,13 +2581,13 @@ void EncartaApp::render_lightbox(ID2D1RenderTarget* rt, float w, float h, bool c
         std::lock_guard<std::mutex> lock(img_mutex_);
         auto dit = decoded_images_.find(lightbox_img_key_);
         if (dit != decoded_images_.end()) {
-            bmp = create_d2d_bitmap(rt, dit->second);
+            bmp = rt->create_bitmap(dit->second);
             if (bmp) gpu_bitmaps_[lightbox_img_key_] = bmp;
         }
     }
 
     if (bmp) {
-        D2D1_SIZE_F bs = bmp->GetSize();
+        SizeF bs = bmp->size();
         float sw = (stage.right - stage.left) - 20.0f;
         float sh = (stage.bottom - stage.top) - 20.0f;
         float s = std::min(sw / std::max(1.0f, bs.width), sh / std::max(1.0f, bs.height));
@@ -2806,7 +2595,7 @@ void EncartaApp::render_lightbox(ID2D1RenderTarget* rt, float w, float h, bool c
         float dw = bs.width * s, dh = bs.height * s;
         float ox = stage.left + ((stage.right - stage.left) - dw) * 0.5f;
         float oy = stage.top + ((stage.bottom - stage.top) - dh) * 0.5f;
-        rt->DrawBitmap(bmp.Get(), D2D1::RectF(ox, oy, ox + dw, oy + dh), 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        rt->draw_bitmap(bmp.get(), RectF(ox, oy, ox + dw, oy + dh), 1.0f);
     } else {
         bool failed = false;
         {
@@ -2816,9 +2605,9 @@ void EncartaApp::render_lightbox(ID2D1RenderTarget* rt, float w, float h, bool c
         if (!failed && !lightbox_ref_.stream_name.empty()) {
             int scale = remaster_2x_ ? 2 : 1;
             enqueue_media_decode(lightbox_img_key_, lightbox_ref_, false, scale, remaster_2x_, true);
-            draw_text(rt, L"Decoding High-Res Encarta Media...", fmt_center_.Get(), stage, theme_.chrome_muted);
+            draw_text(rt, L"Decoding High-Res Encarta Media...", fmt_center_.get(), stage, theme_.chrome_muted);
         } else {
-            draw_text(rt, L"Preview Unavailable", fmt_center_.Get(), stage, theme_.chrome_muted);
+            draw_text(rt, L"Preview Unavailable", fmt_center_.get(), stage, theme_.chrome_muted);
         }
     }
 
@@ -2826,17 +2615,17 @@ void EncartaApp::render_lightbox(ID2D1RenderTarget* rt, float w, float h, bool c
     float fy = stage.bottom + 12.0f;
     std::wstring cap = EncartaDatabase::cp1252_to_wide(lightbox_ref_.caption);
     if (cap.empty()) cap = L"Encarta '95 Multimedia Archive  (" + utf8_to_wide(lightbox_ref_.stream_name) + L")";
-    draw_text(rt, cap, fmt_caption_.Get(), D2D1::RectF(modal.left + 22, fy, modal.right - 160, modal.bottom - 34), rgba(0xDCE4EF));
+    draw_text(rt, cap, fmt_caption_.get(), RectF(modal.left + 22, fy, modal.right - 160, modal.bottom - 34), rgba(0xDCE4EF));
 
     if (!lightbox_ref_.credit.empty()) {
-        draw_text(rt, L"Credit: " + EncartaDatabase::cp1252_to_wide(lightbox_ref_.credit), fmt_ui_small_.Get(),
-                  D2D1::RectF(modal.left + 22, modal.bottom - 30, modal.right - 160, modal.bottom - 10), theme_.accent_gold);
+        draw_text(rt, L"Credit: " + EncartaDatabase::cp1252_to_wide(lightbox_ref_.credit), fmt_ui_small_.get(),
+                  RectF(modal.left + 22, modal.bottom - 30, modal.right - 160, modal.bottom - 10), theme_.accent_gold);
     }
 
     if (lightbox_article_id_ != 0xFFFFFFFFu && (!has_article_ || current_article_.topic_id != lightbox_article_id_)) {
-        D2D1_RECT_F jbtn = D2D1::RectF(modal.right - 148, modal.bottom - 48, modal.right - 20, modal.bottom - 14);
+        RectF jbtn = RectF(modal.right - 148, modal.bottom - 48, modal.right - 20, modal.bottom - 14);
         draw_rounded_box(rt, jbtn, 7.0f, theme_.accent_teal);
-        draw_text(rt, L"Open Article", fmt_center_.Get(), jbtn, rgba(0xFFFFFF));
+        draw_text(rt, L"Open Article", fmt_center_.get(), jbtn, rgba(0xFFFFFF));
         add_hit(collect_hits, jbtn, "lb_jump_art", [this, tid = lightbox_article_id_]() {
             close_lightbox();
             navigate_to_article(tid, true);
@@ -2844,12 +2633,12 @@ void EncartaApp::render_lightbox(ID2D1RenderTarget* rt, float w, float h, bool c
     }
 }
 
-void EncartaApp::render_atlas_view(ID2D1RenderTarget* rt, float x, float y, float w, float h, bool collect_hits) {
-    rt->FillRectangle(D2D1::RectF(x, y, x + w, y + h), brush(rt, theme_.page_bg));
+void EncartaApp::render_atlas_view(Canvas* rt, float x, float y, float w, float h, bool collect_hits) {
+    rt->fill_rect(RectF(x, y, x + w, y + h), theme_.page_bg);
     const auto& atlas = db_.atlas();
     if (!atlas.is_open()) {
-        draw_text(rt, L"ENCYC95/ATLAS.M12 World Atlas archive was not found on this disc.", fmt_h2_.Get(),
-                  D2D1::RectF(x + 32, y + 32, x + w - 32, y + 80), theme_.text_secondary);
+        draw_text(rt, L"ENCYC95/ATLAS.M12 World Atlas archive was not found on this disc.", fmt_h2_.get(),
+                  RectF(x + 32, y + 32, x + w - 32, y + 80), theme_.text_secondary);
         return;
     }
 
@@ -2866,7 +2655,7 @@ void EncartaApp::render_atlas_view(ID2D1RenderTarget* rt, float x, float y, floa
     // ------------------------------------------------------------------------
     // 1. Left Column: Place Finder (5,768 places) + 6 Quick 3D Globe Views
     // ------------------------------------------------------------------------
-    D2D1_RECT_F left_card = D2D1::RectF(x + pad, body_y, x + pad + left_w, body_y + body_h);
+    RectF left_card = RectF(x + pad, body_y, x + pad + left_w, body_y + body_h);
     atlas_left_rect_ = left_card;
     draw_rounded_box(rt, left_card, 12.0f, theme_.card_bg, theme_.card_border, 1.0f);
 
@@ -2874,42 +2663,42 @@ void EncartaApp::render_atlas_view(ID2D1RenderTarget* rt, float x, float y, floa
     float ly = left_card.top + 12.0f;
     float lw = left_w - 24.0f;
 
-    draw_text(rt, L"WORLD ATLAS FINDER", fmt_ui_small_.Get(), D2D1::RectF(lx, ly, lx + lw, ly + 18), theme_.accent_gold);
+    draw_text(rt, L"WORLD ATLAS FINDER", fmt_ui_small_.get(), RectF(lx, ly, lx + lw, ly + 18), theme_.accent_gold);
     ly += 20.0f;
     wchar_t acnt[64];
     std::swprintf(acnt, 64, L"%zu Maps  \u00B7  %zu Places", atlas.map_count(), atlas.feature_count());
-    draw_text(rt, acnt, fmt_ui_small_.Get(), D2D1::RectF(lx, ly, lx + lw, ly + 16), theme_.text_secondary);
+    draw_text(rt, acnt, fmt_ui_small_.get(), RectF(lx, ly, lx + lw, ly + 16), theme_.text_secondary);
     ly += 22.0f;
 
     // Live Place Search Box
-    D2D1_RECT_F sbox = D2D1::RectF(lx, ly, lx + lw, ly + 32.0f);
+    RectF sbox = RectF(lx, ly, lx + lw, ly + 32.0f);
     draw_rounded_box(rt, sbox, 7.0f, dark_reading_ ? rgba(0x0E131B) : rgba(0xFFFFFF),
                      atlas_search_focused_ ? theme_.accent_teal : theme_.card_border, atlas_search_focused_ ? 1.6f : 1.0f);
     std::wstring disp_q = atlas_search_text_.empty()
         ? (atlas_search_focused_ ? L"" : L"Find city, country, sea...")
         : atlas_search_text_;
     if (atlas_search_focused_ && caret_visible_) disp_q += L"|";
-    draw_text(rt, disp_q, fmt_ui_.Get(), D2D1::RectF(sbox.left + 8, sbox.top, sbox.right - 24, sbox.bottom),
+    draw_text(rt, disp_q, fmt_ui_.get(), RectF(sbox.left + 8, sbox.top, sbox.right - 24, sbox.bottom),
               (atlas_search_text_.empty() && !atlas_search_focused_) ? theme_.text_secondary : theme_.text_primary);
     add_hit(collect_hits, sbox, "atlas_search_box", [this]() {
         search_focused_ = false;
         atlas_search_focused_ = true;
         caret_visible_ = true;
-        InvalidateRect(hwnd_, nullptr, FALSE);
+        invalidate();
     });
     if (!atlas_search_text_.empty()) {
-        D2D1_RECT_F clr = D2D1::RectF(sbox.right - 22, sbox.top + 4, sbox.right - 4, sbox.bottom - 4);
-        draw_text(rt, L"\u2715", fmt_center_.Get(), clr, theme_.text_secondary);
+        RectF clr = RectF(sbox.right - 22, sbox.top + 4, sbox.right - 4, sbox.bottom - 4);
+        draw_text(rt, L"\u2715", fmt_center_.get(), clr, theme_.text_secondary);
         add_hit(collect_hits, clr, "atlas_search_clr", [this]() {
             atlas_search_text_.clear();
             atlas_refresh_search();
-            InvalidateRect(hwnd_, nullptr, FALSE);
+            invalidate();
         });
     }
     ly += 40.0f;
 
     // 6 Quick 3D Globe Views (2x3 Grid)
-    draw_text(rt, L"3D GLOBE VIEWS", fmt_ui_small_.Get(), D2D1::RectF(lx, ly, lx + lw, ly + 16), theme_.accent_teal);
+    draw_text(rt, L"3D GLOBE VIEWS", fmt_ui_small_.get(), RectF(lx, ly, lx + lw, ly + 16), theme_.accent_teal);
     ly += 20.0f;
     struct GlobeShortcut { int idx; const wchar_t* label; };
     const GlobeShortcut globes[] = {
@@ -2920,21 +2709,21 @@ void EncartaApp::render_atlas_view(ID2D1RenderTarget* rt, float x, float y, floa
     for (int i = 0; i < 6; ++i) {
         int col = i % 2;
         int row = i / 2;
-        D2D1_RECT_F gr = D2D1::RectF(lx + col * (gpw + 6.0f), ly + row * 28.0f,
+        RectF gr = RectF(lx + col * (gpw + 6.0f), ly + row * 28.0f,
                                      lx + col * (gpw + 6.0f) + gpw, ly + row * 28.0f + 24.0f);
         bool on = (atlas_map_idx_ == globes[i].idx);
         std::string gid = "atlas_glb_" + std::to_string(i);
         draw_rounded_box(rt, gr, 6.0f,
                          on ? theme_.accent_teal : (is_hovered(gid) ? theme_.page_bg : rgba(0x161D28, dark_reading_ ? 0.9f : 0.08f)),
                          on ? theme_.accent_teal : theme_.card_border, 1.0f);
-        draw_text(rt, globes[i].label, fmt_center_.Get(), gr, on ? rgba(0xFFFFFF) : theme_.text_primary);
+        draw_text(rt, globes[i].label, fmt_center_.get(), gr, on ? rgba(0xFFFFFF) : theme_.text_primary);
         add_hit(collect_hits, gr, gid, [this, idx = globes[i].idx]() {
             play_ui_click();
             atlas_select_map(idx);
         });
     }
     ly += 90.0f;
-    rt->DrawLine(D2D1::Point2F(left_card.left + 8, ly), D2D1::Point2F(left_card.right - 8, ly), brush(rt, theme_.card_border), 1.0f);
+    rt->draw_line(PointF(left_card.left + 8, ly), PointF(left_card.right - 8, ly), theme_.card_border, 1.0f);
     ly += 6.0f;
 
     // Virtualized Place Search Results List
@@ -2944,7 +2733,7 @@ void EncartaApp::render_atlas_view(ID2D1RenderTarget* rt, float x, float y, floa
     float max_sc = std::max(0.0f, atlas_search_results_.size() * row_h - list_h + 8.0f);
     atlas_search_scroll_ = std::clamp(atlas_search_scroll_, 0.0f, max_sc);
 
-    rt->PushAxisAlignedClip(D2D1::RectF(left_card.left + 4, list_top, left_card.right - 4, left_card.bottom - 4), D2D1_ANTIALIAS_MODE_ALIASED);
+    rt->push_clip(RectF(left_card.left + 4, list_top, left_card.right - 4, left_card.bottom - 4), AntialiasMode::Aliased);
     size_t f0 = static_cast<size_t>(std::max(0.0f, std::floor(atlas_search_scroll_ / row_h)));
     size_t vcnt = static_cast<size_t>(std::ceil(list_h / row_h)) + 2;
     const auto& all_feats = atlas.features();
@@ -2952,7 +2741,7 @@ void EncartaApp::render_atlas_view(ID2D1RenderTarget* rt, float x, float y, floa
         size_t fi = atlas_search_results_[i];
         const auto& f = all_feats[fi];
         float ry = list_top + i * row_h - atlas_search_scroll_;
-        D2D1_RECT_F rr = D2D1::RectF(left_card.left + 8, ry + 1, left_card.right - 10, ry + row_h - 2);
+        RectF rr = RectF(left_card.left + 8, ry + 1, left_card.right - 10, ry + row_h - 2);
         std::string rid = "atlas_f_" + std::to_string(fi);
         bool sel = (atlas_selected_hs_ >= 0 && atlas_selected_hs_ < static_cast<int>(atlas_hotspots_.size()) &&
                     atlas_hotspots_[atlas_selected_hs_].feature_idx == static_cast<int>(fi));
@@ -2962,20 +2751,20 @@ void EncartaApp::render_atlas_view(ID2D1RenderTarget* rt, float x, float y, floa
             draw_rounded_box(rt, rr, 6.0f, dark_reading_ ? rgba(0x232B3A) : rgba(0xEAE4D6));
         }
         bool has_wav = !f.wav_stream.empty();
-        draw_text(rt, EncartaDatabase::cp1252_to_wide(f.name), sel ? fmt_ui_bold_.Get() : fmt_ui_.Get(),
-                  D2D1::RectF(rr.left + 8, rr.top + 2, rr.right - (has_wav ? 24 : 8), rr.top + 20),
+        draw_text(rt, EncartaDatabase::cp1252_to_wide(f.name), sel ? fmt_ui_bold_.get() : fmt_ui_.get(),
+                  RectF(rr.left + 8, rr.top + 2, rr.right - (has_wav ? 24 : 8), rr.top + 20),
                   sel ? rgba(0xFFFFFF) : theme_.text_primary);
         const AtlasMap* fm = atlas.get_map(f.map_idx);
         std::wstring sub = fm ? EncartaDatabase::cp1252_to_wide(fm->name) : L"World Atlas";
-        draw_text(rt, sub, fmt_ui_small_.Get(),
-                  D2D1::RectF(rr.left + 8, rr.top + 19, rr.right - (has_wav ? 24 : 8), rr.bottom),
+        draw_text(rt, sub, fmt_ui_small_.get(),
+                  RectF(rr.left + 8, rr.top + 19, rr.right - (has_wav ? 24 : 8), rr.bottom),
                   sel ? rgba(0xC8F0EC) : theme_.text_secondary);
         if (has_wav) {
-            draw_text(rt, L"\U0001F50A", fmt_center_.Get(),
-                      D2D1::RectF(rr.right - 24, rr.top + 4, rr.right - 4, rr.bottom - 4), theme_.accent_gold);
+            draw_text(rt, L"\U0001F50A", fmt_center_.get(),
+                      RectF(rr.right - 24, rr.top + 4, rr.right - 4, rr.bottom - 4), theme_.accent_gold);
         }
         if (rr.bottom > list_top && rr.top < left_card.bottom) {
-            D2D1_RECT_F hr = D2D1::RectF(rr.left, std::max(list_top, rr.top), rr.right, std::min(left_card.bottom, rr.bottom));
+            RectF hr = RectF(rr.left, std::max(list_top, rr.top), rr.right, std::min(left_card.bottom, rr.bottom));
             add_hit(collect_hits, hr, rid, [this, fi]() {
                 play_ui_click();
                 atlas_search_focused_ = false;
@@ -2986,13 +2775,13 @@ void EncartaApp::render_atlas_view(ID2D1RenderTarget* rt, float x, float y, floa
             });
         }
     }
-    rt->PopAxisAlignedClip();
+    rt->pop_clip();
 
     // ------------------------------------------------------------------------
     // 2. Right Column: Place Inspector + Pronunciation + Legend + Map Places
     // ------------------------------------------------------------------------
     float rx = x + w - pad - right_w;
-    D2D1_RECT_F right_card = D2D1::RectF(rx, body_y, rx + right_w, body_y + body_h);
+    RectF right_card = RectF(rx, body_y, rx + right_w, body_y + body_h);
     atlas_right_rect_ = right_card;
     draw_rounded_box(rt, right_card, 12.0f, theme_.card_bg, theme_.card_border, 1.0f);
 
@@ -3001,15 +2790,15 @@ void EncartaApp::render_atlas_view(ID2D1RenderTarget* rt, float x, float y, floa
     // ------------------------------------------------------------------------
     float stage_x = left_card.right + 14.0f;
     float stage_w = std::max(260.0f, rx - stage_x - 14.0f);
-    D2D1_RECT_F stage = D2D1::RectF(stage_x, body_y, stage_x + stage_w, body_y + body_h);
+    RectF stage = RectF(stage_x, body_y, stage_x + stage_w, body_y + body_h);
     // Seamless deep space (#000000) backdrop for Level-1 3D Globes so Earth floats cleanly!
     draw_rounded_box(rt, stage, 12.0f, (cur_map->level == 1) ? rgba(0x000000) : rgba(0x0D121B), theme_.accent_gold, 1.2f);
 
     // Top Stage Header: Breadcrumb Trail + Zoom Out + Legend Toggle
     float top_bar_h = 46.0f;
-    D2D1_RECT_F sbar = D2D1::RectF(stage.left + 1, stage.top + 1, stage.right - 1, stage.top + top_bar_h);
-    rt->FillRectangle(sbar, brush(rt, rgba(0x131A26)));
-    rt->DrawLine(D2D1::Point2F(stage.left, sbar.bottom), D2D1::Point2F(stage.right, sbar.bottom), brush(rt, rgba(0x273244)), 1.0f);
+    RectF sbar = RectF(stage.left + 1, stage.top + 1, stage.right - 1, stage.top + top_bar_h);
+    rt->fill_rect(sbar, rgba(0x131A26));
+    rt->draw_line(PointF(stage.left, sbar.bottom), PointF(stage.right, sbar.bottom), rgba(0x273244), 1.0f);
 
     // Build parent breadcrumb chain (root globe -> ... -> current map)
     std::vector<const AtlasMap*> crumbs;
@@ -3022,21 +2811,21 @@ void EncartaApp::render_atlas_view(ID2D1RenderTarget* rt, float x, float y, floa
 
     // Right-side stage controls first (Legend + Zoom Out)
     float sbx = stage.right - 12.0f;
-    D2D1_RECT_F leg_btn = D2D1::RectF(sbx - 74.0f, stage.top + 9, sbx, stage.top + 37);
+    RectF leg_btn = RectF(sbx - 74.0f, stage.top + 9, sbx, stage.top + 37);
     draw_rounded_box(rt, leg_btn, 6.0f, atlas_show_legend_ ? theme_.accent_gold : (is_hovered("atlas_leg") ? rgba(0x253042) : rgba(0x1A2230)),
                      theme_.accent_gold, 1.0f);
-    draw_text(rt, L"Legend", fmt_center_.Get(), leg_btn, atlas_show_legend_ ? rgba(0x11151C) : theme_.accent_gold);
+    draw_text(rt, L"Legend", fmt_center_.get(), leg_btn, atlas_show_legend_ ? rgba(0x11151C) : theme_.accent_gold);
     add_hit(collect_hits, leg_btn, "atlas_leg", [this]() {
         play_ui_click();
         atlas_show_legend_ = !atlas_show_legend_;
-        InvalidateRect(hwnd_, nullptr, FALSE);
+        invalidate();
     });
     sbx = leg_btn.left - 8.0f;
 
     if (cur_map->parent_idx > 0) {
-        D2D1_RECT_F zout = D2D1::RectF(sbx - 94.0f, stage.top + 9, sbx, stage.top + 37);
+        RectF zout = RectF(sbx - 94.0f, stage.top + 9, sbx, stage.top + 37);
         draw_rounded_box(rt, zout, 6.0f, is_hovered("atlas_zout") ? theme_.accent_teal_hover : theme_.accent_teal);
-        draw_text(rt, L"\u2191 Zoom Out", fmt_center_.Get(), zout, rgba(0xFFFFFF));
+        draw_text(rt, L"\u2191 Zoom Out", fmt_center_.get(), zout, rgba(0xFFFFFF));
         add_hit(collect_hits, zout, "atlas_zout", [this, pidx = cur_map->parent_idx]() {
             play_ui_click();
             atlas_select_map(pidx);
@@ -3051,27 +2840,27 @@ void EncartaApp::render_atlas_view(ID2D1RenderTarget* rt, float x, float y, floa
         std::wstring clbl = EncartaDatabase::cp1252_to_wide(crumbs[ci]->name);
         float cw_b = std::min(180.0f, std::max(54.0f, static_cast<float>(clbl.size()) * 7.6f + 16.0f));
         if (cx_b + cw_b > sbx - 4.0f) break;
-        D2D1_RECT_F cr = D2D1::RectF(cx_b, stage.top + 10, cx_b + cw_b, stage.top + 36);
+        RectF cr = RectF(cx_b, stage.top + 10, cx_b + cw_b, stage.top + 36);
         std::string cid = "atlas_crumb_" + std::to_string(ci);
         if (!is_last) {
             draw_rounded_box(rt, cr, 5.0f, is_hovered(cid) ? rgba(0x243043) : rgba(0x18202D));
-            draw_text(rt, clbl, fmt_center_.Get(), cr, rgba(0xA8B8CD));
+            draw_text(rt, clbl, fmt_center_.get(), cr, rgba(0xA8B8CD));
             add_hit(collect_hits, cr, cid, [this, idx = crumbs[ci]->index]() {
                 play_ui_click();
                 atlas_select_map(idx);
             });
             cx_b = cr.right + 4.0f;
-            draw_text(rt, L"\u203A", fmt_center_.Get(), D2D1::RectF(cx_b, stage.top + 10, cx_b + 12, stage.top + 36), theme_.accent_gold);
+            draw_text(rt, L"\u203A", fmt_center_.get(), RectF(cx_b, stage.top + 10, cx_b + 12, stage.top + 36), theme_.accent_gold);
             cx_b += 14.0f;
         } else {
-            draw_text(rt, clbl, fmt_ui_bold_.Get(), D2D1::RectF(cx_b + 2, stage.top + 8, sbx - 6, stage.top + 38), rgba(0xFAF7F0));
+            draw_text(rt, clbl, fmt_ui_bold_.get(), RectF(cx_b + 2, stage.top + 8, sbx - 6, stage.top + 38), rgba(0xFAF7F0));
         }
     }
 
     // Load & Cache Map .DI$ Bitmap (2x Lanczos-3 Restored when remaster_2x_ is ON)
     int scale = remaster_2x_ ? 2 : 1;
     std::string mkey = "atlas_map:" + std::to_string(atlas_map_idx_) + ":" + std::to_string(scale);
-    ComPtr<ID2D1Bitmap> map_bmp;
+    BitmapPtr map_bmp;
     auto git = gpu_bitmaps_.find(mkey);
     if (git != gpu_bitmaps_.end()) {
         map_bmp = git->second;
@@ -3096,7 +2885,7 @@ void EncartaApp::render_atlas_view(ID2D1RenderTarget* rt, float x, float y, floa
             decoded_images_[mkey] = mimg;
         }
         if (mimg.valid()) {
-            map_bmp = create_d2d_bitmap(rt, mimg);
+            map_bmp = rt->create_bitmap(mimg);
             if (map_bmp) gpu_bitmaps_[mkey] = map_bmp;
         }
     }
@@ -3111,21 +2900,21 @@ void EncartaApp::render_atlas_view(ID2D1RenderTarget* rt, float x, float y, floa
 
     atlas_map_dst_ = {};
     if (map_bmp) {
-        D2D1_SIZE_F bs = map_bmp->GetSize();
+        SizeF bs = map_bmp->size();
         float s = std::min(avail_w / std::max(1.0f, bs.width), avail_h / std::max(1.0f, bs.height));
         float dw = bs.width * s;
         float dh = bs.height * s;
         float ox = map_area_l + (avail_w - dw) * 0.5f;
         float oy = map_area_top + (avail_h - dh) * 0.5f;
-        atlas_map_dst_ = D2D1::RectF(ox, oy, ox + dw, oy + dh);
+        atlas_map_dst_ = RectF(ox, oy, ox + dw, oy + dh);
 
-        rt->DrawBitmap(map_bmp.Get(), atlas_map_dst_, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        rt->draw_bitmap(map_bmp.get(), atlas_map_dst_, 1.0f);
         if (cur_map->level != 1) {
-            rt->DrawRectangle(atlas_map_dst_, brush(rt, rgba(0xDFAD52, 0.35f)), 1.0f);
+            rt->draw_rect(atlas_map_dst_, rgba(0xDFAD52, 0.35f), 1.0f);
         }
 
         // Draw crisp vector PLY2 highlight for Selected & Hovered regions/cities!
-        rt->PushAxisAlignedClip(atlas_map_dst_, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        rt->push_clip(atlas_map_dst_, AntialiasMode::PerPrimitive);
         if (atlas_selected_hs_ >= 0 && atlas_selected_hs_ < static_cast<int>(atlas_hotspots_.size())) {
             const auto& shs = atlas_hotspots_[atlas_selected_hs_];
             draw_ply2_overlay(rt, shs.geom, atlas_map_dst_, atlas_src_w_, atlas_src_h_,
@@ -3136,18 +2925,18 @@ void EncartaApp::render_atlas_view(ID2D1RenderTarget* rt, float x, float y, floa
                 float sy_m = (atlas_map_dst_.bottom - atlas_map_dst_.top) / static_cast<float>(atlas_src_h_);
                 float bx = atlas_map_dst_.left + 0.5f * (shs.geom.x1 + shs.geom.x2) * sx_m;
                 float by = atlas_map_dst_.top + 0.5f * (shs.geom.y1 + shs.geom.y2) * sy_m;
-                rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(bx, by), 13.0f, 13.0f), brush(rt, rgba(0xDFAD52, 0.32f)));
-                rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(bx, by), 9.0f, 9.0f), brush(rt, theme_.accent_gold), 2.0f);
-                rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(bx, by), 3.8f, 3.8f), brush(rt, theme_.accent_teal));
+                rt->fill_ellipse(Ellipse(PointF(bx, by), 13.0f, 13.0f), rgba(0xDFAD52, 0.32f));
+                rt->draw_ellipse(Ellipse(PointF(bx, by), 9.0f, 9.0f), theme_.accent_gold, 2.0f);
+                rt->fill_ellipse(Ellipse(PointF(bx, by), 3.8f, 3.8f), theme_.accent_teal);
             }
         }
         if (atlas_hover_hs_ >= 0 && atlas_hover_hs_ < static_cast<int>(atlas_hotspots_.size()) && atlas_hover_hs_ != atlas_selected_hs_) {
             const auto& hhs = atlas_hotspots_[atlas_hover_hs_];
-            D2D1_COLOR_F col = (hhs.zoom_map_idx > 0) ? theme_.accent_teal : theme_.accent_gold;
+            Color col = (hhs.zoom_map_idx > 0) ? theme_.accent_teal : theme_.accent_gold;
             draw_ply2_overlay(rt, hhs.geom, atlas_map_dst_, atlas_src_w_, atlas_src_h_,
-                              D2D1::ColorF(col.r, col.g, col.b, 0.22f), col, 2.0f);
+                              Color(col.r, col.g, col.b, 0.22f), col, 2.0f);
         }
-        rt->PopAxisAlignedClip();
+        rt->pop_clip();
 
         // Floating Hover Tooltip
         if (atlas_hover_hs_ >= 0 && atlas_hover_hs_ < static_cast<int>(atlas_hotspots_.size())) {
@@ -3158,9 +2947,9 @@ void EncartaApp::render_atlas_view(ID2D1RenderTarget* rt, float x, float y, floa
             float tw = std::min(280.0f, std::max(100.0f, static_cast<float>(tip.size()) * 7.2f + 22.0f));
             float tx = std::clamp(mouse_x_ + 14.0f, stage.left + 10.0f, stage.right - tw - 10.0f);
             float ty = std::clamp(mouse_y_ - 34.0f, sbar.bottom + 8.0f, stage.bottom - bot_bar_h - 34.0f);
-            D2D1_RECT_F tr = D2D1::RectF(tx, ty, tx + tw, ty + 28.0f);
+            RectF tr = RectF(tx, ty, tx + tw, ty + 28.0f);
             draw_rounded_box(rt, tr, 6.0f, rgba(0x111722, 0.94f), theme_.accent_gold, 1.0f);
-            draw_text(rt, tip, fmt_center_.Get(), tr, rgba(0xFAF7F0));
+            draw_text(rt, tip, fmt_center_.get(), tr, rgba(0xFAF7F0));
         }
     }
 
@@ -3172,12 +2961,12 @@ void EncartaApp::render_atlas_view(ID2D1RenderTarget* rt, float x, float y, floa
             if (!tm) return;
             bool hov = is_hovered(id);
             float rad = 18.0f;
-            D2D1_ELLIPSE e = D2D1::Ellipse(D2D1::Point2F(cx_c, cy_c), rad, rad);
-            rt->FillEllipse(e, brush(rt, hov ? theme_.accent_gold : rgba(0x182130, 0.90f)));
-            rt->DrawEllipse(e, brush(rt, theme_.accent_gold), 1.4f);
-            draw_text(rt, glyph, fmt_center_.Get(), D2D1::RectF(cx_c - rad, cy_c - rad, cx_c + rad, cy_c + rad),
+            Ellipse e = Ellipse(PointF(cx_c, cy_c), rad, rad);
+            rt->fill_ellipse(e, hov ? theme_.accent_gold : rgba(0x182130, 0.90f));
+            rt->draw_ellipse(e, theme_.accent_gold, 1.4f);
+            draw_text(rt, glyph, fmt_center_.get(), RectF(cx_c - rad, cy_c - rad, cx_c + rad, cy_c + rad),
                       hov ? rgba(0x11151C) : theme_.accent_gold);
-            add_hit(collect_hits, D2D1::RectF(cx_c - rad, cy_c - rad, cx_c + rad, cy_c + rad), id, [this, target_idx]() {
+            add_hit(collect_hits, RectF(cx_c - rad, cy_c - rad, cx_c + rad, cy_c + rad), id, [this, target_idx]() {
                 play_ui_click();
                 atlas_select_map(target_idx);
             });
@@ -3191,33 +2980,33 @@ void EncartaApp::render_atlas_view(ID2D1RenderTarget* rt, float x, float y, floa
     }
 
     // Bottom Stage Bar: Cartographic Distance Scale Bar + Level Badge
-    D2D1_RECT_F bbar = D2D1::RectF(stage.left + 1, stage.bottom - bot_bar_h, stage.right - 1, stage.bottom - 1);
-    rt->FillRectangle(bbar, brush(rt, rgba(0x131A26)));
-    rt->DrawLine(D2D1::Point2F(stage.left, bbar.top), D2D1::Point2F(stage.right, bbar.top), brush(rt, rgba(0x273244)), 1.0f);
+    RectF bbar = RectF(stage.left + 1, stage.bottom - bot_bar_h, stage.right - 1, stage.bottom - 1);
+    rt->fill_rect(bbar, rgba(0x131A26));
+    rt->draw_line(PointF(stage.left, bbar.top), PointF(stage.right, bbar.top), rgba(0x273244), 1.0f);
 
     if (cur_map->scale_miles > 0) {
         float bar_x = stage.left + 16.0f;
         float bar_y = bbar.top + 22.0f;
         float bar_w = 88.0f;
-        rt->DrawLine(D2D1::Point2F(bar_x, bar_y), D2D1::Point2F(bar_x + bar_w, bar_y), brush(rt, theme_.accent_gold), 2.0f);
-        rt->DrawLine(D2D1::Point2F(bar_x, bar_y - 5), D2D1::Point2F(bar_x, bar_y + 1), brush(rt, theme_.accent_gold), 1.6f);
-        rt->DrawLine(D2D1::Point2F(bar_x + bar_w * 0.5f, bar_y - 3), D2D1::Point2F(bar_x + bar_w * 0.5f, bar_y + 1), brush(rt, theme_.accent_gold), 1.2f);
-        rt->DrawLine(D2D1::Point2F(bar_x + bar_w, bar_y - 5), D2D1::Point2F(bar_x + bar_w, bar_y + 1), brush(rt, theme_.accent_gold), 1.6f);
+        rt->draw_line(PointF(bar_x, bar_y), PointF(bar_x + bar_w, bar_y), theme_.accent_gold, 2.0f);
+        rt->draw_line(PointF(bar_x, bar_y - 5), PointF(bar_x, bar_y + 1), theme_.accent_gold, 1.6f);
+        rt->draw_line(PointF(bar_x + bar_w * 0.5f, bar_y - 3), PointF(bar_x + bar_w * 0.5f, bar_y + 1), theme_.accent_gold, 1.2f);
+        rt->draw_line(PointF(bar_x + bar_w, bar_y - 5), PointF(bar_x + bar_w, bar_y + 1), theme_.accent_gold, 1.6f);
         int km = static_cast<int>(std::lround(cur_map->scale_miles * 1.60934));
         wchar_t sbuf[64];
         std::swprintf(sbuf, 64, L"Scale: %u mi (%d km)", cur_map->scale_miles, km);
-        draw_text(rt, sbuf, fmt_ui_small_.Get(), D2D1::RectF(bar_x + bar_w + 10, bbar.top + 8, bar_x + bar_w + 200, bbar.bottom - 4), rgba(0xC5D2E3));
+        draw_text(rt, sbuf, fmt_ui_small_.get(), RectF(bar_x + bar_w + 10, bbar.top + 8, bar_x + bar_w + 200, bbar.bottom - 4), rgba(0xC5D2E3));
     } else {
-        draw_text(rt, L"Use Compass Arrows or Keyboard Arrows to Spin 3D Globe", fmt_ui_small_.Get(),
-                  D2D1::RectF(stage.left + 16, bbar.top + 8, stage.right - 160, bbar.bottom - 4), rgba(0x9BAAC0));
+        draw_text(rt, L"Use Compass Arrows or Keyboard Arrows to Spin 3D Globe", fmt_ui_small_.get(),
+                  RectF(stage.left + 16, bbar.top + 8, stage.right - 160, bbar.bottom - 4), rgba(0x9BAAC0));
     }
     std::wstring lvl_str = utf8_to_wide(AtlasEngine::level_label(cur_map->level));
-    draw_text(rt, lvl_str, fmt_ui_small_.Get(), D2D1::RectF(stage.right - 150, bbar.top + 8, stage.right - 14, bbar.bottom - 4), theme_.accent_teal);
+    draw_text(rt, lvl_str, fmt_ui_small_.get(), RectF(stage.right - 150, bbar.top + 8, stage.right - 14, bbar.bottom - 4), theme_.accent_teal);
 
     // ------------------------------------------------------------------------
     // 4. Populate Right Place Inspector Panel
     // ------------------------------------------------------------------------
-    rt->PushAxisAlignedClip(right_card, D2D1_ANTIALIAS_MODE_ALIASED);
+    rt->push_clip(right_card, AntialiasMode::Aliased);
     float ix = right_card.left + 14.0f;
     float iy = right_card.top + 14.0f;
     float iw = right_w - 28.0f;
@@ -3250,27 +3039,27 @@ void EncartaApp::render_atlas_view(ID2D1RenderTarget* rt, float x, float y, floa
     uint32_t subj_tid = (subj_ctx != 0) ? db_.resolve_context_id(subj_ctx) : 0xFFFFFFFFu;
     if (subj_tid == 0xFFFFFFFFu) subj_tid = db_.find_article_by_title(subj_name);
 
-    draw_text(rt, L"PLACE INSPECTOR", fmt_ui_small_.Get(), D2D1::RectF(ix, iy, ix + iw, iy + 16), theme_.accent_gold);
+    draw_text(rt, L"PLACE INSPECTOR", fmt_ui_small_.get(), RectF(ix, iy, ix + iw, iy + 16), theme_.accent_gold);
     iy += 18.0f;
-    draw_text(rt, EncartaDatabase::cp1252_to_wide(subj_name), fmt_h1_.Get(), D2D1::RectF(ix, iy, ix + iw, iy + 32), theme_.text_heading);
+    draw_text(rt, EncartaDatabase::cp1252_to_wide(subj_name), fmt_h1_.get(), RectF(ix, iy, ix + iw, iy + 32), theme_.text_heading);
     iy += 32.0f;
-    draw_text(rt, subj_sub, fmt_ui_small_.Get(), D2D1::RectF(ix, iy, ix + iw, iy + 18), theme_.text_secondary);
+    draw_text(rt, subj_sub, fmt_ui_small_.get(), RectF(ix, iy, ix + iw, iy + 18), theme_.text_secondary);
     iy += 26.0f;
 
     // Action Buttons: Spoken GSM 6.10 Pronunciation + Read Encyclopedia Article + Zoom In
     if (!subj_wav.empty()) {
-        D2D1_RECT_F pbtn = D2D1::RectF(ix, iy, ix + iw, iy + 34.0f);
+        RectF pbtn = RectF(ix, iy, ix + iw, iy + 34.0f);
         draw_rounded_box(rt, pbtn, 7.0f, is_hovered("atlas_pron") ? rgba(0xE8B960) : theme_.accent_gold);
-        draw_text(rt, L"\U0001F50A  Pronounce Place Name", fmt_center_.Get(), pbtn, rgba(0x11151C));
+        draw_text(rt, L"\U0001F50A  Pronounce Place Name", fmt_center_.get(), pbtn, rgba(0x11151C));
         add_hit(collect_hits, pbtn, "atlas_pron", [this, wv = subj_wav, nm = subj_name]() {
             atlas_play_pronunciation(wv, nm);
         });
         iy += 40.0f;
     }
     if (subj_tid != 0xFFFFFFFFu) {
-        D2D1_RECT_F abtn = D2D1::RectF(ix, iy, ix + iw, iy + 34.0f);
+        RectF abtn = RectF(ix, iy, ix + iw, iy + 34.0f);
         draw_rounded_box(rt, abtn, 7.0f, is_hovered("atlas_art") ? theme_.accent_teal_hover : theme_.accent_teal);
-        draw_text(rt, L"Read Encyclopedia Article  \u2192", fmt_center_.Get(), abtn, rgba(0xFFFFFF));
+        draw_text(rt, L"Read Encyclopedia Article  \u2192", fmt_center_.get(), abtn, rgba(0xFFFFFF));
         add_hit(collect_hits, abtn, "atlas_art", [this, subj_tid]() {
             play_ui_click();
             navigate_to_article(subj_tid, true);
@@ -3280,9 +3069,9 @@ void EncartaApp::render_atlas_view(ID2D1RenderTarget* rt, float x, float y, floa
     if (subj_zoom > 0 && subj_zoom != atlas_map_idx_) {
         const AtlasMap* zm = atlas.get_map(subj_zoom);
         std::wstring zlbl = L"Zoom Into " + (zm ? EncartaDatabase::cp1252_to_wide(zm->name) : L"Region") + L" Map";
-        D2D1_RECT_F zbtn = D2D1::RectF(ix, iy, ix + iw, iy + 32.0f);
+        RectF zbtn = RectF(ix, iy, ix + iw, iy + 32.0f);
         draw_rounded_box(rt, zbtn, 7.0f, is_hovered("atlas_zin") ? theme_.sidebar_active : theme_.page_bg, theme_.accent_teal, 1.2f);
-        draw_text(rt, zlbl, fmt_center_.Get(), zbtn, is_hovered("atlas_zin") ? rgba(0xFFFFFF) : theme_.accent_teal);
+        draw_text(rt, zlbl, fmt_center_.get(), zbtn, is_hovered("atlas_zin") ? rgba(0xFFFFFF) : theme_.accent_teal);
         add_hit(collect_hits, zbtn, "atlas_zin", [this, subj_zoom]() {
             play_ui_click();
             atlas_select_map(subj_zoom);
@@ -3293,32 +3082,32 @@ void EncartaApp::render_atlas_view(ID2D1RenderTarget* rt, float x, float y, floa
     // Optional Map Legend Panel (LEGEND.DIB)
     if (atlas_show_legend_) {
         std::string lkey = "atlas_legend";
-        ComPtr<ID2D1Bitmap> lbmp;
+        BitmapPtr lbmp;
         auto lgit = gpu_bitmaps_.find(lkey);
         if (lgit != gpu_bitmaps_.end()) {
             lbmp = lgit->second;
         } else {
             ImageBGRA limg;
             if (atlas.load_legend_image(limg)) {
-                lbmp = create_d2d_bitmap(rt, limg);
+                lbmp = rt->create_bitmap(limg);
                 if (lbmp) gpu_bitmaps_[lkey] = lbmp;
             }
         }
         if (lbmp) {
-            D2D1_SIZE_F ls = lbmp->GetSize();
+            SizeF ls = lbmp->size();
             float lh = std::min(190.0f, iw * (ls.height / std::max(1.0f, ls.width)));
-            D2D1_RECT_F lbox = D2D1::RectF(ix, iy, ix + iw, iy + lh + 8.0f);
+            RectF lbox = RectF(ix, iy, ix + iw, iy + lh + 8.0f);
             draw_rounded_box(rt, lbox, 8.0f, rgba(0xFFFFFF), theme_.card_border, 1.0f);
-            rt->DrawBitmap(lbmp.Get(), D2D1::RectF(ix + 4, iy + 4, ix + iw - 4, iy + lh + 4), 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+            rt->draw_bitmap(lbmp.get(), RectF(ix + 4, iy + 4, ix + iw - 4, iy + lh + 4), 1.0f);
             iy += lh + 16.0f;
         }
     }
 
-    rt->DrawLine(D2D1::Point2F(ix, iy), D2D1::Point2F(ix + iw, iy), brush(rt, theme_.card_border), 1.0f);
+    rt->draw_line(PointF(ix, iy), PointF(ix + iw, iy), theme_.card_border, 1.0f);
     iy += 10.0f;
 
     // Deduplicated List of Places & Zoomable Regions on Current Map
-    draw_text(rt, L"PLACES & REGIONS ON THIS MAP", fmt_ui_small_.Get(), D2D1::RectF(ix, iy, ix + iw, iy + 18), theme_.accent_teal);
+    draw_text(rt, L"PLACES & REGIONS ON THIS MAP", fmt_ui_small_.get(), RectF(ix, iy, ix + iw, iy + 18), theme_.accent_teal);
     iy += 22.0f;
 
     float plist_top = iy;
@@ -3340,13 +3129,13 @@ void EncartaApp::render_atlas_view(ID2D1RenderTarget* rt, float x, float y, floa
     float max_ps = std::max(0.0f, unique_hs.size() * prow_h - plist_h + 8.0f);
     atlas_places_scroll_ = std::clamp(atlas_places_scroll_, 0.0f, max_ps);
 
-    rt->PushAxisAlignedClip(D2D1::RectF(right_card.left + 4, plist_top, right_card.right - 4, right_card.bottom - 4), D2D1_ANTIALIAS_MODE_ALIASED);
+    rt->push_clip(RectF(right_card.left + 4, plist_top, right_card.right - 4, right_card.bottom - 4), AntialiasMode::Aliased);
     for (size_t ui = 0; ui < unique_hs.size(); ++ui) {
         int hi = unique_hs[ui];
         const auto& hs = atlas_hotspots_[hi];
         float py = plist_top + ui * prow_h - atlas_places_scroll_;
         if (py + prow_h < plist_top || py > right_card.bottom) continue;
-        D2D1_RECT_F pr = D2D1::RectF(ix, py + 1, ix + iw, py + prow_h - 1);
+        RectF pr = RectF(ix, py + 1, ix + iw, py + prow_h - 1);
         std::string pid = "atlas_mp_" + std::to_string(hi);
         bool sel = (hi == atlas_selected_hs_);
         if (sel) {
@@ -3357,38 +3146,38 @@ void EncartaApp::render_atlas_view(ID2D1RenderTarget* rt, float x, float y, floa
         bool has_zoom = (hs.zoom_map_idx > 0 && hs.zoom_map_idx != atlas_map_idx_);
         bool has_wav = !hs.wav_stream.empty();
         float right_pad = (has_zoom ? 20.0f : 0.0f) + (has_wav ? 20.0f : 0.0f) + 6.0f;
-        draw_text(rt, EncartaDatabase::cp1252_to_wide(hs.display_name), sel ? fmt_ui_bold_.Get() : fmt_ui_.Get(),
-                  D2D1::RectF(pr.left + 8, pr.top, pr.right - right_pad, pr.bottom),
+        draw_text(rt, EncartaDatabase::cp1252_to_wide(hs.display_name), sel ? fmt_ui_bold_.get() : fmt_ui_.get(),
+                  RectF(pr.left + 8, pr.top, pr.right - right_pad, pr.bottom),
                   sel ? rgba(0xFFFFFF) : theme_.text_primary);
         if (has_wav) {
-            draw_text(rt, L"\U0001F50A", fmt_center_.Get(),
-                      D2D1::RectF(pr.right - right_pad, pr.top, pr.right - right_pad + 20, pr.bottom), theme_.accent_gold);
+            draw_text(rt, L"\U0001F50A", fmt_center_.get(),
+                      RectF(pr.right - right_pad, pr.top, pr.right - right_pad + 20, pr.bottom), theme_.accent_gold);
         }
         if (has_zoom) {
-            draw_text(rt, L"\u2192", fmt_center_.Get(),
-                      D2D1::RectF(pr.right - 20, pr.top, pr.right - 2, pr.bottom), sel ? rgba(0xFFFFFF) : theme_.accent_teal);
+            draw_text(rt, L"\u2192", fmt_center_.get(),
+                      RectF(pr.right - 20, pr.top, pr.right - 2, pr.bottom), sel ? rgba(0xFFFFFF) : theme_.accent_teal);
         }
-        D2D1_RECT_F hr = D2D1::RectF(pr.left, std::max(plist_top, pr.top), pr.right, std::min(right_card.bottom, pr.bottom));
+        RectF hr = RectF(pr.left, std::max(plist_top, pr.top), pr.right, std::min(right_card.bottom, pr.bottom));
         add_hit(collect_hits, hr, pid, [this, hi, has_zoom, zidx = hs.zoom_map_idx]() {
             play_ui_click();
             if (atlas_selected_hs_ == hi && has_zoom) {
                 atlas_select_map(zidx);
             } else {
                 atlas_selected_hs_ = hi;
-                InvalidateRect(hwnd_, nullptr, FALSE);
+                invalidate();
             }
         });
     }
-    rt->PopAxisAlignedClip();
-    rt->PopAxisAlignedClip();
+    rt->pop_clip();
+    rt->pop_clip();
 }
 
-void EncartaApp::render_timeline_view(ID2D1RenderTarget* rt, float x, float y, float w, float h, bool collect_hits) {
-    rt->FillRectangle(D2D1::RectF(x, y, x + w, y + h), brush(rt, theme_.page_bg));
+void EncartaApp::render_timeline_view(Canvas* rt, float x, float y, float w, float h, bool collect_hits) {
+    rt->fill_rect(RectF(x, y, x + w, y + h), theme_.page_bg);
     const auto& tl = db_.timeline();
     if (!tl.is_open()) {
-        draw_text(rt, L"ENCYC95/TIMELINE.M12 Historical Timeline archive was not found on this disc.", fmt_h2_.Get(),
-                  D2D1::RectF(x + 32, y + 32, x + w - 32, y + 80), theme_.text_secondary);
+        draw_text(rt, L"ENCYC95/TIMELINE.M12 Historical Timeline archive was not found on this disc.", fmt_h2_.get(),
+                  RectF(x + 32, y + 32, x + w - 32, y + 80), theme_.text_secondary);
         return;
     }
 
@@ -3398,7 +3187,7 @@ void EncartaApp::render_timeline_view(ID2D1RenderTarget* rt, float x, float y, f
     // ------------------------------------------------------------------------
     // 1. Top Era Navigation Bar + Live Year Badge + Pan Arrows
     // ------------------------------------------------------------------------
-    D2D1_RECT_F top_bar = D2D1::RectF(x + pad, y + 10.0f, x + w - pad, y + 10.0f + top_h);
+    RectF top_bar = RectF(x + pad, y + 10.0f, x + w - pad, y + 10.0f + top_h);
     draw_rounded_box(rt, top_bar, 10.0f, rgba(0x131924), theme_.accent_gold, 1.0f);
 
     float mural_w = (w - pad * 2.0f);
@@ -3411,27 +3200,27 @@ void EncartaApp::render_timeline_view(ID2D1RenderTarget* rt, float x, float y, f
     int32_t center_year = tl.x_to_year(timeline_scroll_x_ + vis_src_w * 0.5f);
     std::wstring yr_lbl = utf8_to_wide(TimelineEngine::format_year(center_year));
 
-    D2D1_RECT_F ybadge = D2D1::RectF(top_bar.left + 10, top_bar.top + 7, top_bar.left + 148, top_bar.bottom - 7);
+    RectF ybadge = RectF(top_bar.left + 10, top_bar.top + 7, top_bar.left + 148, top_bar.bottom - 7);
     draw_rounded_box(rt, ybadge, 6.0f, theme_.accent_gold);
-    draw_text(rt, yr_lbl, fmt_center_.Get(), ybadge, rgba(0x11151C));
+    draw_text(rt, yr_lbl, fmt_center_.get(), ybadge, rgba(0x11151C));
 
     // Right Pan Arrows
     float px_r = top_bar.right - 10.0f;
-    D2D1_RECT_F pan_r = D2D1::RectF(px_r - 32, top_bar.top + 8, px_r, top_bar.bottom - 8);
+    RectF pan_r = RectF(px_r - 32, top_bar.top + 8, px_r, top_bar.bottom - 8);
     draw_rounded_box(rt, pan_r, 6.0f, is_hovered("tl_pan_r") ? theme_.accent_teal : rgba(0x1F2937), theme_.border, 1.0f);
-    draw_text(rt, L"\u25B6", fmt_center_.Get(), pan_r, rgba(0xFFFFFF));
+    draw_text(rt, L"\u25B6", fmt_center_.get(), pan_r, rgba(0xFFFFFF));
     add_hit(collect_hits, pan_r, "tl_pan_r", [this, max_sx]() {
         timeline_scroll_x_ = std::min(max_sx, timeline_scroll_x_ + 520.0f);
-        InvalidateRect(hwnd_, nullptr, FALSE);
+        invalidate();
     });
     px_r -= 38.0f;
 
-    D2D1_RECT_F pan_l = D2D1::RectF(px_r - 32, top_bar.top + 8, px_r, top_bar.bottom - 8);
+    RectF pan_l = RectF(px_r - 32, top_bar.top + 8, px_r, top_bar.bottom - 8);
     draw_rounded_box(rt, pan_l, 6.0f, is_hovered("tl_pan_l") ? theme_.accent_teal : rgba(0x1F2937), theme_.border, 1.0f);
-    draw_text(rt, L"\u25C0", fmt_center_.Get(), pan_l, rgba(0xFFFFFF));
+    draw_text(rt, L"\u25C0", fmt_center_.get(), pan_l, rgba(0xFFFFFF));
     add_hit(collect_hits, pan_l, "tl_pan_l", [this]() {
         timeline_scroll_x_ = std::max(0.0f, timeline_scroll_x_ - 520.0f);
-        InvalidateRect(hwnd_, nullptr, FALSE);
+        invalidate();
     });
     px_r -= 42.0f;
 
@@ -3452,10 +3241,10 @@ void EncartaApp::render_timeline_view(ID2D1RenderTarget* rt, float x, float y, f
     float ex = ybadge.right + 12.0f;
     for (int i = 0; i < 10; ++i) {
         if (ex + eras[i].bw > px_r) break;
-        D2D1_RECT_F er = D2D1::RectF(ex, top_bar.top + 8, ex + eras[i].bw, top_bar.bottom - 8);
+        RectF er = RectF(ex, top_bar.top + 8, ex + eras[i].bw, top_bar.bottom - 8);
         std::string eid = "tl_era_" + std::to_string(i);
         draw_rounded_box(rt, er, 6.0f, is_hovered(eid) ? theme_.accent_teal : rgba(0x1C2432), rgba(0x2D3A4E), 1.0f);
-        draw_text(rt, eras[i].label, fmt_center_.Get(), er, is_hovered(eid) ? rgba(0xFFFFFF) : rgba(0xD2DCEB));
+        draw_text(rt, eras[i].label, fmt_center_.get(), er, is_hovered(eid) ? rgba(0xFFFFFF) : rgba(0xD2DCEB));
         add_hit(collect_hits, er, eid, [this, yr = eras[i].year]() {
             play_ui_click();
             timeline_jump_to_year(yr);
@@ -3468,32 +3257,32 @@ void EncartaApp::render_timeline_view(ID2D1RenderTarget* rt, float x, float y, f
     // ------------------------------------------------------------------------
     float ruler_h = 26.0f;
     float ruler_y = top_bar.bottom + 8.0f;
-    D2D1_RECT_F ruler = D2D1::RectF(x + pad, ruler_y, x + w - pad, ruler_y + ruler_h);
-    rt->FillRectangle(ruler, brush(rt, rgba(0x0F1520)));
-    rt->DrawRectangle(ruler, brush(rt, rgba(0x2A364B)), 1.0f);
+    RectF ruler = RectF(x + pad, ruler_y, x + w - pad, ruler_y + ruler_h);
+    rt->fill_rect(ruler, rgba(0x0F1520));
+    rt->draw_rect(ruler, rgba(0x2A364B), 1.0f);
 
-    rt->PushAxisAlignedClip(ruler, D2D1_ANTIALIAS_MODE_ALIASED);
+    rt->push_clip(ruler, AntialiasMode::Aliased);
     for (const auto& tp : tl.periods()) {
         float sx = ruler.left + (static_cast<float>(tp.x_px) - timeline_scroll_x_) * mural_scale;
         if (sx < ruler.left - 80.0f || sx > ruler.right + 80.0f) continue;
-        rt->DrawLine(D2D1::Point2F(sx, ruler.top + 14), D2D1::Point2F(sx, ruler.bottom), brush(rt, theme_.accent_gold), 1.4f);
-        draw_text(rt, utf8_to_wide(tp.label), fmt_ui_small_.Get(),
-                  D2D1::RectF(sx + 4, ruler.top + 2, sx + 116, ruler.bottom - 2), theme_.accent_gold);
+        rt->draw_line(PointF(sx, ruler.top + 14), PointF(sx, ruler.bottom), theme_.accent_gold, 1.4f);
+        draw_text(rt, utf8_to_wide(tp.label), fmt_ui_small_.get(),
+                  RectF(sx + 4, ruler.top + 2, sx + 116, ruler.bottom - 2), theme_.accent_gold);
     }
-    rt->PopAxisAlignedClip();
+    rt->pop_clip();
 
-    D2D1_RECT_F mural = D2D1::RectF(x + pad, ruler.bottom, x + w - pad, ruler.bottom + mural_h);
+    RectF mural = RectF(x + pad, ruler.bottom, x + w - pad, ruler.bottom + mural_h);
     timeline_mural_rect_ = mural;
-    rt->FillRectangle(mural, brush(rt, rgba(0x0B0F17)));
+    rt->fill_rect(mural, rgba(0x0B0F17));
 
     // Stream & Cache ONLY Visible Panoramic Strips (TC001.RLE..TC099.RLE, 160x400 each!)
-    rt->PushAxisAlignedClip(mural, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    rt->push_clip(mural, AntialiasMode::PerPrimitive);
     int s0 = std::clamp(static_cast<int>(std::floor(timeline_scroll_x_ / TimelineEngine::kStripWidth)), 0, TimelineEngine::kStripCount - 1);
     int s1 = std::clamp(static_cast<int>(std::floor((timeline_scroll_x_ + vis_src_w) / TimelineEngine::kStripWidth)), 0, TimelineEngine::kStripCount - 1);
 
     for (int s = s0; s <= s1; ++s) {
         std::string skey = "tl_strip:" + std::to_string(s);
-        ComPtr<ID2D1Bitmap> sbmp;
+        BitmapPtr sbmp;
         auto git = gpu_bitmaps_.find(skey);
         if (git != gpu_bitmaps_.end()) {
             sbmp = git->second;
@@ -3509,19 +3298,19 @@ void EncartaApp::render_timeline_view(ID2D1RenderTarget* rt, float x, float y, f
                 decoded_images_[skey] = simg;
             }
             if (simg.valid()) {
-                sbmp = create_d2d_bitmap(rt, simg);
+                sbmp = rt->create_bitmap(simg);
                 if (sbmp) gpu_bitmaps_[skey] = sbmp;
             }
         }
         if (sbmp) {
             float sx0 = mural.left + (static_cast<float>(s * TimelineEngine::kStripWidth) - timeline_scroll_x_) * mural_scale;
             float sx1 = mural.left + (static_cast<float>((s + 1) * TimelineEngine::kStripWidth) - timeline_scroll_x_) * mural_scale + 0.6f;
-            rt->DrawBitmap(sbmp.Get(), D2D1::RectF(sx0, mural.top, sx1, mural.bottom), 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+            rt->draw_bitmap(sbmp.get(), RectF(sx0, mural.top, sx1, mural.bottom), 1.0f);
         }
     }
 
     // Draw TIMESHED.PLY vector highlights on Selected & Hovered events
-    D2D1_RECT_F full_pano_dst = D2D1::RectF(
+    RectF full_pano_dst = RectF(
         mural.left - timeline_scroll_x_ * mural_scale, mural.top,
         mural.left + (static_cast<float>(TimelineEngine::kPanoramaWidth) - timeline_scroll_x_) * mural_scale, mural.bottom);
 
@@ -3544,22 +3333,22 @@ void EncartaApp::render_timeline_view(ID2D1RenderTarget* rt, float x, float y, f
         float tw = std::min(320.0f, std::max(100.0f, static_cast<float>(tip.size()) * 7.2f + 22.0f));
         float tx = std::clamp(mouse_x_ + 14.0f, mural.left + 8.0f, mural.right - tw - 8.0f);
         float ty = std::clamp(mouse_y_ - 32.0f, mural.top + 8.0f, mural.bottom - 34.0f);
-        D2D1_RECT_F tr = D2D1::RectF(tx, ty, tx + tw, ty + 28.0f);
+        RectF tr = RectF(tx, ty, tx + tw, ty + 28.0f);
         draw_rounded_box(rt, tr, 6.0f, rgba(0x111722, 0.94f), theme_.accent_gold, 1.0f);
-        draw_text(rt, tip, fmt_center_.Get(), tr, rgba(0xFAF7F0));
+        draw_text(rt, tip, fmt_center_.get(), tr, rgba(0xFAF7F0));
     }
-    rt->PopAxisAlignedClip();
-    rt->DrawRectangle(mural, brush(rt, theme_.accent_gold), 1.0f);
+    rt->pop_clip();
+    rt->draw_rect(mural, theme_.accent_gold, 1.0f);
 
     // Panoramic Overview Scrubber Track right below mural
-    D2D1_RECT_F scrub = D2D1::RectF(mural.left, mural.bottom + 5.0f, mural.right, mural.bottom + 17.0f);
+    RectF scrub = RectF(mural.left, mural.bottom + 5.0f, mural.right, mural.bottom + 17.0f);
     timeline_scrubber_rect_ = scrub;
     draw_rounded_box(rt, scrub, 6.0f, rgba(0x151D2B), rgba(0x2B384E), 1.0f);
     float thumb_frac = std::clamp(vis_src_w / static_cast<float>(TimelineEngine::kPanoramaWidth), 0.04f, 1.0f);
     float thumb_w = (scrub.right - scrub.left) * thumb_frac;
     float pos_frac = (max_sx > 1.0f) ? (timeline_scroll_x_ / max_sx) : 0.0f;
     float thumb_x = scrub.left + pos_frac * ((scrub.right - scrub.left) - thumb_w);
-    draw_rounded_box(rt, D2D1::RectF(thumb_x, scrub.top + 1.5f, thumb_x + thumb_w, scrub.bottom - 1.5f), 4.5f, theme_.accent_gold);
+    draw_rounded_box(rt, RectF(thumb_x, scrub.top + 1.5f, thumb_x + thumb_w, scrub.bottom - 1.5f), 4.5f, theme_.accent_gold);
 
     // ------------------------------------------------------------------------
     // 3. Bottom Split Panel: Chronology List (Left) + Historical Essay & Map (Right)
@@ -3568,14 +3357,14 @@ void EncartaApp::render_timeline_view(ID2D1RenderTarget* rt, float x, float y, f
     float split_h = std::max(140.0f, (y + h) - split_y - 12.0f);
 
     float ev_w = std::min(312.0f, std::max(240.0f, w * 0.27f));
-    D2D1_RECT_F ev_card = D2D1::RectF(x + pad, split_y, x + pad + ev_w, split_y + split_h);
+    RectF ev_card = RectF(x + pad, split_y, x + pad + ev_w, split_y + split_h);
     timeline_events_rect_ = ev_card;
     draw_rounded_box(rt, ev_card, 12.0f, theme_.card_bg, theme_.card_border, 1.0f);
 
-    draw_text(rt, L"CHRONOLOGY  (238 EVENTS)", fmt_ui_small_.Get(),
-              D2D1::RectF(ev_card.left + 12, ev_card.top + 10, ev_card.right - 12, ev_card.top + 28), theme_.accent_gold);
-    rt->DrawLine(D2D1::Point2F(ev_card.left + 8, ev_card.top + 32), D2D1::Point2F(ev_card.right - 8, ev_card.top + 32),
-                 brush(rt, theme_.card_border), 1.0f);
+    draw_text(rt, L"CHRONOLOGY  (238 EVENTS)", fmt_ui_small_.get(),
+              RectF(ev_card.left + 12, ev_card.top + 10, ev_card.right - 12, ev_card.top + 28), theme_.accent_gold);
+    rt->draw_line(PointF(ev_card.left + 8, ev_card.top + 32), PointF(ev_card.right - 8, ev_card.top + 32),
+                 theme_.card_border, 1.0f);
 
     const auto& evs = tl.events();
     float ev_list_top = ev_card.top + 36.0f;
@@ -3584,17 +3373,17 @@ void EncartaApp::render_timeline_view(ID2D1RenderTarget* rt, float x, float y, f
     float max_ev_sc = std::max(0.0f, evs.size() * ev_row_h - ev_list_h + 8.0f);
     timeline_events_scroll_ = std::clamp(timeline_events_scroll_, 0.0f, max_ev_sc);
 
-    rt->PushAxisAlignedClip(D2D1::RectF(ev_card.left + 4, ev_list_top, ev_card.right - 4, ev_card.bottom - 4), D2D1_ANTIALIAS_MODE_ALIASED);
+    rt->push_clip(RectF(ev_card.left + 4, ev_list_top, ev_card.right - 4, ev_card.bottom - 4), AntialiasMode::Aliased);
     size_t e0 = static_cast<size_t>(std::max(0.0f, std::floor(timeline_events_scroll_ / ev_row_h)));
     size_t ecnt = static_cast<size_t>(std::ceil(ev_list_h / ev_row_h)) + 2;
     for (size_t i = e0; i < evs.size() && i < e0 + ecnt; ++i) {
         const auto& ev = evs[i];
         float ry = ev_list_top + i * ev_row_h - timeline_events_scroll_;
-        D2D1_RECT_F rr = D2D1::RectF(ev_card.left + 8, ry + 1, ev_card.right - 8, ry + ev_row_h - 1);
+        RectF rr = RectF(ev_card.left + 8, ry + 1, ev_card.right - 8, ry + ev_row_h - 1);
         if (ev.is_era_divider) {
             draw_rounded_box(rt, rr, 4.0f, dark_reading_ ? rgba(0x1A2230) : rgba(0xEFE8D8));
-            draw_text(rt, utf8_to_wide(ev.title), fmt_ui_small_.Get(),
-                      D2D1::RectF(rr.left + 8, rr.top, rr.right - 8, rr.bottom), theme_.accent_gold);
+            draw_text(rt, utf8_to_wide(ev.title), fmt_ui_small_.get(),
+                      RectF(rr.left + 8, rr.top, rr.right - 8, rr.bottom), theme_.accent_gold);
             continue;
         }
         bool sel = (ev.hotspot_idx >= 0 && ev.hotspot_idx == timeline_selected_hs_) ||
@@ -3607,15 +3396,15 @@ void EncartaApp::render_timeline_view(ID2D1RenderTarget* rt, float x, float y, f
             draw_rounded_box(rt, rr, 6.0f, dark_reading_ ? rgba(0x232B3A) : rgba(0xEAE4D6));
         }
         bool has_map = (ev.hotspot_idx >= 0 && !tl.hotspots()[ev.hotspot_idx].tmap_stream.empty());
-        draw_text(rt, EncartaDatabase::cp1252_to_wide(ev.title), sel ? fmt_ui_bold_.Get() : fmt_ui_.Get(),
-                  D2D1::RectF(rr.left + 8, rr.top, rr.right - (has_map ? 24 : 6), rr.bottom),
+        draw_text(rt, EncartaDatabase::cp1252_to_wide(ev.title), sel ? fmt_ui_bold_.get() : fmt_ui_.get(),
+                  RectF(rr.left + 8, rr.top, rr.right - (has_map ? 24 : 6), rr.bottom),
                   sel ? rgba(0xFFFFFF) : theme_.text_primary);
         if (has_map) {
-            draw_text(rt, L"\U0001F5FA", fmt_center_.Get(),
-                      D2D1::RectF(rr.right - 22, rr.top, rr.right - 2, rr.bottom), theme_.accent_gold);
+            draw_text(rt, L"\U0001F5FA", fmt_center_.get(),
+                      RectF(rr.right - 22, rr.top, rr.right - 2, rr.bottom), theme_.accent_gold);
         }
         if (rr.bottom > ev_list_top && rr.top < ev_card.bottom) {
-            D2D1_RECT_F hr = D2D1::RectF(rr.left, std::max(ev_list_top, rr.top), rr.right, std::min(ev_card.bottom, rr.bottom));
+            RectF hr = RectF(rr.left, std::max(ev_list_top, rr.top), rr.right, std::min(ev_card.bottom, rr.bottom));
             add_hit(collect_hits, hr, eid, [this, hi = ev.hotspot_idx, xpx = ev.x_px]() {
                 play_ui_click();
                 if (hi >= 0) {
@@ -3623,15 +3412,15 @@ void EncartaApp::render_timeline_view(ID2D1RenderTarget* rt, float x, float y, f
                 } else {
                     float vw = std::max(400.0f, timeline_mural_rect_.right - timeline_mural_rect_.left);
                     timeline_scroll_x_ = std::max(0.0f, xpx - vw * 0.5f);
-                    InvalidateRect(hwnd_, nullptr, FALSE);
+                    invalidate();
                 }
             });
         }
     }
-    rt->PopAxisAlignedClip();
+    rt->pop_clip();
 
     // Right Column: Historical Essay + Historical Empire Map (TMAP) + TimelineJump Article Pills
-    D2D1_RECT_F es_card = D2D1::RectF(ev_card.right + 14.0f, split_y, x + w - pad, split_y + split_h);
+    RectF es_card = RectF(ev_card.right + 14.0f, split_y, x + w - pad, split_y + split_h);
     timeline_essay_rect_ = es_card;
     draw_rounded_box(rt, es_card, 12.0f, theme_.card_bg, theme_.card_border, 1.0f);
 
@@ -3641,15 +3430,15 @@ void EncartaApp::render_timeline_view(ID2D1RenderTarget* rt, float x, float y, f
     float text_right = es_card.right - 16.0f - (comp_w > 0.0f ? comp_w + 14.0f : 0.0f);
 
     if (comp_w > 0.0f) {
-        D2D1_RECT_F comp = D2D1::RectF(es_card.right - comp_w - 14.0f, es_card.top + 14.0f,
+        RectF comp = RectF(es_card.right - comp_w - 14.0f, es_card.top + 14.0f,
                                        es_card.right - 14.0f, es_card.bottom - 14.0f);
         draw_rounded_box(rt, comp, 10.0f, rgba(0x0E131D), theme_.accent_gold, 1.0f);
 
         if (!timeline_active_tmap_.empty()) {
-            draw_text(rt, L"HISTORICAL EMPIRE MAP", fmt_ui_small_.Get(),
-                      D2D1::RectF(comp.left + 10, comp.top + 8, comp.right - 10, comp.top + 24), theme_.accent_gold);
+            draw_text(rt, L"HISTORICAL EMPIRE MAP", fmt_ui_small_.get(),
+                      RectF(comp.left + 10, comp.top + 8, comp.right - 10, comp.top + 24), theme_.accent_gold);
             std::string tkey = "tl_tmap:" + timeline_active_tmap_ + ":" + std::to_string(remaster_2x_ ? 2 : 1);
-            ComPtr<ID2D1Bitmap> tbmp;
+            BitmapPtr tbmp;
             auto git = gpu_bitmaps_.find(tkey);
             if (git != gpu_bitmaps_.end()) {
                 tbmp = git->second;
@@ -3665,33 +3454,33 @@ void EncartaApp::render_timeline_view(ID2D1RenderTarget* rt, float x, float y, f
                     decoded_images_[tkey] = timg;
                 }
                 if (timg.valid()) {
-                    tbmp = create_d2d_bitmap(rt, timg);
+                    tbmp = rt->create_bitmap(timg);
                     if (tbmp) gpu_bitmaps_[tkey] = tbmp;
                 }
             }
             if (tbmp) {
-                D2D1_SIZE_F ts = tbmp->GetSize();
+                SizeF ts = tbmp->size();
                 float aw = (comp.right - comp.left) - 16.0f;
                 float ah = (comp.bottom - comp.top) - 52.0f;
                 float s = std::min(aw / std::max(1.0f, ts.width), ah / std::max(1.0f, ts.height));
                 float dw = ts.width * s, dh = ts.height * s;
-                D2D1_RECT_F dst = D2D1::RectF(
+                RectF dst = RectF(
                     comp.left + ((comp.right - comp.left) - dw) * 0.5f,
                     comp.top + 28.0f + (ah - dh) * 0.5f,
                     comp.left + ((comp.right - comp.left) + dw) * 0.5f,
                     comp.top + 28.0f + (ah + dh) * 0.5f);
-                rt->DrawBitmap(tbmp.Get(), dst, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                rt->draw_bitmap(tbmp.get(), dst, 1.0f);
             }
-            draw_text(rt, utf8_to_wide(timeline_active_tmap_), fmt_ui_small_.Get(),
-                      D2D1::RectF(comp.left + 10, comp.bottom - 22, comp.right - 10, comp.bottom - 4), rgba(0x9BAAC0));
+            draw_text(rt, utf8_to_wide(timeline_active_tmap_), fmt_ui_small_.get(),
+                      RectF(comp.left + 10, comp.bottom - 22, comp.right - 10, comp.bottom - 4), rgba(0x9BAAC0));
         } else if (has_timeline_essay_ && !timeline_essay_.media_rids.empty()) {
-            draw_text(rt, L"ARCHIVE ILLUSTRATION", fmt_ui_small_.Get(),
-                      D2D1::RectF(comp.left + 10, comp.top + 8, comp.right - 10, comp.top + 24), theme_.accent_teal);
+            draw_text(rt, L"ARCHIVE ILLUSTRATION", fmt_ui_small_.get(),
+                      RectF(comp.left + 10, comp.top + 8, comp.right - 10, comp.top + 24), theme_.accent_teal);
             const std::string& rid = timeline_essay_.media_rids[0];
             MediaRef mr;
             if (db_.resolve_media_ref(rid, timeline_essay_.title, 'I', mr) && !mr.stream_name.empty()) {
                 std::string mkey = "tl_media:" + rid;
-                ComPtr<ID2D1Bitmap> mbmp;
+                BitmapPtr mbmp;
                 auto git = gpu_bitmaps_.find(mkey);
                 if (git != gpu_bitmaps_.end()) {
                     mbmp = git->second;
@@ -3704,29 +3493,29 @@ void EncartaApp::render_timeline_view(ID2D1RenderTarget* rt, float x, float y, f
                         if (dit != decoded_images_.end()) { mimg = dit->second; have = true; }
                     }
                     if (have && mimg.valid()) {
-                        mbmp = create_d2d_bitmap(rt, mimg);
+                        mbmp = rt->create_bitmap(mimg);
                         if (mbmp) gpu_bitmaps_[mkey] = mbmp;
                     } else {
                         enqueue_media_decode(mkey, mr, true, 1, false, true);
                     }
                 }
                 if (mbmp) {
-                    D2D1_SIZE_F ms = mbmp->GetSize();
+                    SizeF ms = mbmp->size();
                     float aw = (comp.right - comp.left) - 16.0f;
                     float ah = (comp.bottom - comp.top) - 56.0f;
                     float s = std::min(aw / std::max(1.0f, ms.width), ah / std::max(1.0f, ms.height));
                     float dw = ms.width * s, dh = ms.height * s;
-                    D2D1_RECT_F dst = D2D1::RectF(
+                    RectF dst = RectF(
                         comp.left + ((comp.right - comp.left) - dw) * 0.5f,
                         comp.top + 28.0f + (ah - dh) * 0.5f,
                         comp.left + ((comp.right - comp.left) + dw) * 0.5f,
                         comp.top + 28.0f + (ah + dh) * 0.5f);
-                    rt->DrawBitmap(mbmp.Get(), dst, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                    rt->draw_bitmap(mbmp.get(), dst, 1.0f);
                 } else {
-                    draw_text(rt, L"Loading Media...", fmt_center_.Get(), comp, rgba(0x94A3B8));
+                    draw_text(rt, L"Loading Media...", fmt_center_.get(), comp, rgba(0x94A3B8));
                 }
-                draw_text(rt, L"Click to Enlarge in Lightbox", fmt_ui_small_.Get(),
-                          D2D1::RectF(comp.left + 10, comp.bottom - 24, comp.right - 10, comp.bottom - 6), theme_.accent_gold);
+                draw_text(rt, L"Click to Enlarge in Lightbox", fmt_ui_small_.get(),
+                          RectF(comp.left + 10, comp.bottom - 24, comp.right - 10, comp.bottom - 6), theme_.accent_gold);
                 add_hit(collect_hits, comp, "tl_comp_open", [this, mr]() {
                     play_ui_click();
                     open_lightbox(mr, 0xFFFFFFFFu);
@@ -3736,7 +3525,7 @@ void EncartaApp::render_timeline_view(ID2D1RenderTarget* rt, float x, float y, f
     }
 
     // Scrollable Essay Body + TimelineJump Encyclopedia Pills
-    rt->PushAxisAlignedClip(D2D1::RectF(es_card.left + 10, es_card.top + 10, text_right + 4, es_card.bottom - 10), D2D1_ANTIALIAS_MODE_ALIASED);
+    rt->push_clip(RectF(es_card.left + 10, es_card.top + 10, text_right + 4, es_card.bottom - 10), AntialiasMode::Aliased);
     float ex_t = es_card.left + 16.0f;
     float ew_t = std::max(180.0f, text_right - ex_t);
     float ey = es_card.top + 14.0f - timeline_essay_scroll_;
@@ -3747,17 +3536,15 @@ void EncartaApp::render_timeline_view(ID2D1RenderTarget* rt, float x, float y, f
     }
 
     if (has_timeline_essay_) {
-        draw_text(rt, L"HISTORICAL ESSAY  \u00B7  TIMELINE.M12", fmt_ui_small_.Get(),
-                  D2D1::RectF(ex_t, ey, ex_t + ew_t, ey + 18), theme_.accent_teal);
+        draw_text(rt, L"HISTORICAL ESSAY  \u00B7  TIMELINE.M12", fmt_ui_small_.get(),
+                  RectF(ex_t, ey, ex_t + ew_t, ey + 18), theme_.accent_teal);
         ey += 20.0f;
 
         std::wstring etitle = EncartaDatabase::cp1252_to_wide(timeline_essay_.title);
-        ComPtr<IDWriteTextLayout> tlay;
-        if (SUCCEEDED(dwrite_factory_->CreateTextLayout(etitle.c_str(), static_cast<UINT32>(etitle.size()),
-                                                        fmt_h1_.Get(), ew_t, 120.0f, tlay.GetAddressOf()))) {
-            DWRITE_TEXT_METRICS tm{};
-            tlay->GetMetrics(&tm);
-            rt->DrawTextLayout(D2D1::Point2F(ex_t, ey), tlay.Get(), brush(rt, theme_.text_heading));
+        TextLayoutPtr tlay = host_->text().create_layout(etitle, *fmt_h1_, ew_t, 120.0f);
+        if (tlay) {
+            gfx::TextMetrics tm = tlay->metrics();
+            rt->draw_layout(PointF(ex_t, ey), tlay.get(), theme_.text_heading);
             ey += tm.height + 12.0f;
         }
 
@@ -3777,22 +3564,18 @@ void EncartaApp::render_timeline_view(ID2D1RenderTarget* rt, float x, float y, f
                 }
             }
             if (ptext.empty()) continue;
-            ComPtr<IDWriteTextLayout> play;
-            if (SUCCEEDED(dwrite_factory_->CreateTextLayout(ptext.c_str(), static_cast<UINT32>(ptext.size()),
-                                                            fmt_body_.Get(), ew_t, 4000.0f, play.GetAddressOf()))) {
-                play->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_PROPORTIONAL, 1.38f, 1.08f);
-                ComPtr<ID2D1SolidColorBrush> lbr;
-                rt->CreateSolidColorBrush(theme_.text_link, lbr.GetAddressOf());
+            TextLayoutPtr play = host_->text().create_layout(ptext, *fmt_body_, ew_t, 4000.0f);
+            if (play) {
+                play->set_line_spacing(1.38f, 1.08f);
                 for (const auto& ls : pl_rec.links) {
-                    DWRITE_TEXT_RANGE tr{ls.start, ls.length};
-                    play->SetUnderline(TRUE, tr);
-                    play->SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD, tr);
-                    if (lbr) play->SetDrawingEffect(lbr.Get(), tr);
+                    TextRange tr{ls.start, ls.length};
+                    play->set_underline(true, tr);
+                    play->set_font_weight(FontWeight::SemiBold, tr);
+                    play->set_color(theme_.text_link, tr);
                 }
-                DWRITE_TEXT_METRICS pm{};
-                play->GetMetrics(&pm);
+                gfx::TextMetrics pm = play->metrics();
                 if (ey + pm.height > es_card.top && ey < es_card.bottom) {
-                    rt->DrawTextLayout(D2D1::Point2F(ex_t, ey), play.Get(), brush(rt, theme_.text_primary));
+                    rt->draw_layout(PointF(ex_t, ey), play.get(), theme_.text_primary);
                 }
                 if (collect_hits && !pl_rec.links.empty()) {
                     pl_rec.layout = play;
@@ -3807,8 +3590,8 @@ void EncartaApp::render_timeline_view(ID2D1RenderTarget* rt, float x, float y, f
         // Clickable Encyclopedia Article Jump Pills (from TimelineJump('0x...') macros!)
         if (!timeline_essay_.article_links.empty()) {
             ey += 6.0f;
-            draw_text(rt, L"RELATED ENCYCLOPEDIA ARTICLES", fmt_ui_small_.Get(),
-                      D2D1::RectF(ex_t, ey, ex_t + ew_t, ey + 18), theme_.accent_gold);
+            draw_text(rt, L"RELATED ENCYCLOPEDIA ARTICLES", fmt_ui_small_.get(),
+                      RectF(ex_t, ey, ex_t + ew_t, ey + 18), theme_.accent_gold);
             ey += 22.0f;
 
             float lx_p = ex_t;
@@ -3821,12 +3604,12 @@ void EncartaApp::render_timeline_view(ID2D1RenderTarget* rt, float x, float y, f
                 std::wstring plbl = L"\u2192 " + (sum ? EncartaDatabase::cp1252_to_wide(sum->title) : utf8_to_wide(al.label));
                 float pw = std::min(ew_t, std::max(94.0f, static_cast<float>(plbl.size()) * 7.6f + 22.0f));
                 if (lx_p + pw > ex_t + ew_t) { lx_p = ex_t; ey += 34.0f; }
-                D2D1_RECT_F pr = D2D1::RectF(lx_p, ey, lx_p + pw, ey + 28.0f);
+                RectF pr = RectF(lx_p, ey, lx_p + pw, ey + 28.0f);
                 std::string lid = "tl_jmp_" + std::to_string(li);
                 draw_rounded_box(rt, pr, 14.0f, is_hovered(lid) ? theme_.accent_teal_hover : theme_.accent_teal);
-                draw_text(rt, plbl, fmt_center_.Get(), pr, rgba(0xFFFFFF));
+                draw_text(rt, plbl, fmt_center_.get(), pr, rgba(0xFFFFFF));
                 if (pr.bottom > es_card.top && pr.top < es_card.bottom) {
-                    D2D1_RECT_F hr = D2D1::RectF(pr.left, std::max(es_card.top, pr.top), pr.right, std::min(es_card.bottom, pr.bottom));
+                    RectF hr = RectF(pr.left, std::max(es_card.top, pr.top), pr.right, std::min(es_card.bottom, pr.bottom));
                     add_hit(collect_hits, hr, lid, [this, tid]() {
                         play_ui_click();
                         navigate_to_article(tid, true);
@@ -3838,26 +3621,26 @@ void EncartaApp::render_timeline_view(ID2D1RenderTarget* rt, float x, float y, f
         }
     } else {
         draw_text(rt, L"Click any illustrated event on the 15,840-pixel Timeline panorama or chronology list to read its historical essay.",
-                  fmt_body_.Get(), D2D1::RectF(ex_t, ey + 18, ex_t + ew_t, ey + 90), theme_.text_secondary);
+                  fmt_body_.get(), RectF(ex_t, ey + 18, ex_t + ew_t, ey + 90), theme_.text_secondary);
     }
 
     float max_es_sc = std::max(0.0f, (ey + timeline_essay_scroll_) - es_card.bottom + 24.0f);
     timeline_essay_scroll_ = std::clamp(timeline_essay_scroll_, 0.0f, max_es_sc);
-    rt->PopAxisAlignedClip();
+    rt->pop_clip();
 }
 
-void EncartaApp::render_mindmaze_view(ID2D1RenderTarget* rt, float x, float y, float w, float h, bool collect_hits) {
+void EncartaApp::render_mindmaze_view(Canvas* rt, float x, float y, float w, float h, bool collect_hits) {
     // Rich dark obsidian medieval theater surface for castle immersion
-    rt->FillRectangle(D2D1::RectF(x, y, x + w, y + h), brush(rt, rgba(0x0E131C)));
+    rt->fill_rect(RectF(x, y, x + w, y + h), rgba(0x0E131C));
     const auto& mm = db_.mindmaze();
     if (!mm.is_open()) {
         draw_text(rt, L"MindMaze archives (MM95.EXE / MINDMAZE.DB / MM95BAG.M12) were not found on this disc.",
-                  fmt_h2_.Get(), D2D1::RectF(x + 32, y + 32, x + w - 32, y + 80), rgba(0xB8C4D4));
+                  fmt_h2_.get(), RectF(x + 32, y + 32, x + w - 32, y + 80), rgba(0xB8C4D4));
         return;
     }
 
     int scale = remaster_2x_ ? 2 : 1;
-    auto get_mm_bmp = [&](const std::string& key, std::function<bool(ImageBGRA&)> loader) -> ComPtr<ID2D1Bitmap> {
+    auto get_mm_bmp = [&](const std::string& key, std::function<bool(ImageBGRA&)> loader) -> BitmapPtr {
         auto git = gpu_bitmaps_.find(key);
         if (git != gpu_bitmaps_.end()) return git->second;
         ImageBGRA img;
@@ -3871,7 +3654,7 @@ void EncartaApp::render_mindmaze_view(ID2D1RenderTarget* rt, float x, float y, f
             decoded_images_[key] = img;
         }
         if (img.valid()) {
-            ComPtr<ID2D1Bitmap> bmp = create_d2d_bitmap(rt, img);
+            BitmapPtr bmp = rt->create_bitmap(img);
             if (bmp) gpu_bitmaps_[key] = bmp;
             return bmp;
         }
@@ -3887,28 +3670,28 @@ void EncartaApp::render_mindmaze_view(ID2D1RenderTarget* rt, float x, float y, f
     if (mm_phase_ == MindMazePhase::Title) {
         float setup_w = std::min(358.0f, std::max(300.0f, w * 0.32f));
         float stage_w = std::max(320.0f, w - setup_w - pad * 3.0f);
-        D2D1_RECT_F stage = D2D1::RectF(x + pad, y + pad, x + pad + stage_w, y + h - pad);
-        D2D1_RECT_F panel = D2D1::RectF(stage.right + pad, y + pad, x + w - pad, y + h - pad);
+        RectF stage = RectF(x + pad, y + pad, x + pad + stage_w, y + h - pad);
+        RectF panel = RectF(stage.right + pad, y + pad, x + w - pad, y + h - pad);
 
         // Left: Iconic 636x437 Celtic Dragon & Jester Title Art!
         draw_rounded_box(rt, stage, 14.0f, rgba(0x141B27), theme_.accent_gold, 1.4f);
-        ComPtr<ID2D1Bitmap> banner = get_mm_bmp("mm_banner:" + std::to_string(scale), [&](ImageBGRA& out) {
+        BitmapPtr banner = get_mm_bmp("mm_banner:" + std::to_string(scale), [&](ImageBGRA& out) {
             return mm.load_title_banner(out, remaster_2x_);
         });
         if (banner) {
-            D2D1_SIZE_F bs = banner->GetSize();
+            SizeF bs = banner->size();
             float aw = (stage.right - stage.left) - 28.0f;
             float ah = (stage.bottom - stage.top) - 96.0f;
             float s = std::min(aw / std::max(1.0f, bs.width), ah / std::max(1.0f, bs.height));
             float dw = bs.width * s, dh = bs.height * s;
             float ox = stage.left + ((stage.right - stage.left) - dw) * 0.5f;
             float oy = stage.top + 18.0f + (ah - dh) * 0.5f;
-            D2D1_RECT_F dst = D2D1::RectF(ox, oy, ox + dw, oy + dh);
-            rt->DrawBitmap(banner.Get(), dst, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
-            rt->DrawRectangle(dst, brush(rt, rgba(0xDFAD52, 0.7f)), 1.5f);
+            RectF dst = RectF(ox, oy, ox + dw, oy + dh);
+            rt->draw_bitmap(banner.get(), dst, 1.0f);
+            rt->draw_rect(dst, rgba(0xDFAD52, 0.7f), 1.5f);
         }
         draw_text(rt, L"Who dares to enter Castle MindMaze? Answer Encarta trivia riddles to break Zorlock's time-space curse!",
-                  fmt_body_.Get(), D2D1::RectF(stage.left + 22, stage.bottom - 66, stage.right - 22, stage.bottom - 14), rgba(0xD8E2EE));
+                  fmt_body_.get(), RectF(stage.left + 22, stage.bottom - 66, stage.right - 22, stage.bottom - 14), rgba(0xD8E2EE));
 
         // Right: Quest Configuration Card
         draw_rounded_box(rt, panel, 14.0f, rgba(0x161E2B), rgba(0x2D3B50), 1.0f);
@@ -3916,39 +3699,39 @@ void EncartaApp::render_mindmaze_view(ID2D1RenderTarget* rt, float x, float y, f
         float py = panel.top + 16.0f;
         float pw = (panel.right - panel.left) - 36.0f;
 
-        draw_text(rt, L"CASTLE MINDMAZE  \u00B7  1995 EDITION", fmt_ui_small_.Get(), D2D1::RectF(px, py, px + pw, py + 18), theme_.accent_gold);
+        draw_text(rt, L"CASTLE MINDMAZE  \u00B7  1995 EDITION", fmt_ui_small_.get(), RectF(px, py, px + pw, py + 18), theme_.accent_gold);
         py += 22.0f;
-        draw_text(rt, L"Begin Your Quest", fmt_h1_.Get(), D2D1::RectF(px, py, px + pw, py + 32), rgba(0xFAF7F0));
+        draw_text(rt, L"Begin Your Quest", fmt_h1_.get(), RectF(px, py, px + pw, py + 32), rgba(0xFAF7F0));
         py += 34.0f;
         wchar_t qcnt[96];
         std::swprintf(qcnt, 96, L"%zu Encarta Trivia Questions  \u00B7  14 Castle Characters", mm.question_count());
-        draw_text(rt, qcnt, fmt_ui_small_.Get(), D2D1::RectF(px, py, px + pw, py + 18), rgba(0x94A3B8));
+        draw_text(rt, qcnt, fmt_ui_small_.get(), RectF(px, py, px + pw, py + 18), rgba(0x94A3B8));
         py += 26.0f;
 
         // Difficulty Selector (Levels 1..4 from MINDMAZE.IDX!)
-        draw_text(rt, L"DIFFICULTY LEVEL", fmt_ui_small_.Get(), D2D1::RectF(px, py, px + pw, py + 18), theme_.accent_teal);
+        draw_text(rt, L"DIFFICULTY LEVEL", fmt_ui_small_.get(), RectF(px, py, px + pw, py + 18), theme_.accent_teal);
         py += 22.0f;
         const wchar_t* dlbls[] = { L"1 \u00B7 Apprentice", L"2 \u00B7 Explorer", L"3 \u00B7 Scholar", L"4 \u00B7 Master" };
         float dw_btn = (pw - 8.0f) * 0.5f;
         for (int i = 0; i < 4; ++i) {
             int col = i % 2, row = i / 2;
-            D2D1_RECT_F dr = D2D1::RectF(px + col * (dw_btn + 8.0f), py + row * 34.0f,
+            RectF dr = RectF(px + col * (dw_btn + 8.0f), py + row * 34.0f,
                                          px + col * (dw_btn + 8.0f) + dw_btn, py + row * 34.0f + 28.0f);
             bool on = (mm_difficulty_ == i);
             std::string did = "mm_diff_" + std::to_string(i);
             draw_rounded_box(rt, dr, 6.0f, on ? theme_.accent_teal : (is_hovered(did) ? rgba(0x243043) : rgba(0x1D2636)),
                              on ? theme_.accent_teal : rgba(0x314056), 1.0f);
-            draw_text(rt, dlbls[i], fmt_center_.Get(), dr, on ? rgba(0xFFFFFF) : rgba(0xD5DFEC));
+            draw_text(rt, dlbls[i], fmt_center_.get(), dr, on ? rgba(0xFFFFFF) : rgba(0xD5DFEC));
             add_hit(collect_hits, dr, did, [this, i]() {
                 play_ui_click();
                 mm_difficulty_ = i;
-                InvalidateRect(hwnd_, nullptr, FALSE);
+                invalidate();
             });
         }
         py += 76.0f;
 
         // Area of Interest Selector (All Areas + 9 Encarta Categories!)
-        draw_text(rt, L"AREA OF INTEREST", fmt_ui_small_.Get(), D2D1::RectF(px, py, px + pw, py + 18), theme_.accent_teal);
+        draw_text(rt, L"AREA OF INTEREST", fmt_ui_small_.get(), RectF(px, py, px + pw, py + 18), theme_.accent_teal);
         py += 22.0f;
         const wchar_t* clbls[10] = {
             L"All Areas (Mixed)", L"Physical Science", L"Life Science", L"Geography",
@@ -3958,70 +3741,70 @@ void EncartaApp::render_mindmaze_view(ID2D1RenderTarget* rt, float x, float y, f
         for (int i = 0; i < 10; ++i) {
             int cat_val = i - 1; // -1 = All Areas, 0..8 = Encarta category
             int col = i % 2, row = i / 2;
-            D2D1_RECT_F cr = D2D1::RectF(px + col * (dw_btn + 8.0f), py + row * 30.0f,
+            RectF cr = RectF(px + col * (dw_btn + 8.0f), py + row * 30.0f,
                                          px + col * (dw_btn + 8.0f) + dw_btn, py + row * 30.0f + 25.0f);
             bool on = (mm_cat_filter_ == cat_val);
             std::string cid = "mm_cat_" + std::to_string(i);
             draw_rounded_box(rt, cr, 6.0f, on ? theme_.accent_gold : (is_hovered(cid) ? rgba(0x243043) : rgba(0x1D2636)),
                              on ? theme_.accent_gold : rgba(0x2C384D), 1.0f);
-            draw_text(rt, clbls[i], fmt_center_.Get(), cr, on ? rgba(0x11151C) : rgba(0xCFD9E6));
+            draw_text(rt, clbls[i], fmt_center_.get(), cr, on ? rgba(0x11151C) : rgba(0xCFD9E6));
             add_hit(collect_hits, cr, cid, [this, cat_val]() {
                 play_ui_click();
                 mm_cat_filter_ = cat_val;
-                InvalidateRect(hwnd_, nullptr, FALSE);
+                invalidate();
             });
         }
         py += 160.0f;
 
         // Audio toggles (Castle MIDI & Sound Effects)
-        D2D1_RECT_F mbtn = D2D1::RectF(px, py, px + dw_btn, py + 28.0f);
+        RectF mbtn = RectF(px, py, px + dw_btn, py + 28.0f);
         draw_rounded_box(rt, mbtn, 6.0f, mm_music_enabled_ ? rgba(0x1E3A3A) : rgba(0x1D2636),
                          mm_music_enabled_ ? theme_.accent_teal : rgba(0x314056), 1.0f);
-        draw_text(rt, mm_music_enabled_ ? L"\u266B Castle MIDI: ON" : L"\u266B Castle MIDI: OFF", fmt_center_.Get(), mbtn, rgba(0xE2F4F2));
+        draw_text(rt, mm_music_enabled_ ? L"\u266B Castle MIDI: ON" : L"\u266B Castle MIDI: OFF", fmt_center_.get(), mbtn, rgba(0xE2F4F2));
         add_hit(collect_hits, mbtn, "mm_tog_midi", [this]() {
             mm_music_enabled_ = !mm_music_enabled_;
             if (!mm_music_enabled_) audio_.stop();
-            InvalidateRect(hwnd_, nullptr, FALSE);
+            invalidate();
         });
 
-        D2D1_RECT_F sbtn = D2D1::RectF(px + dw_btn + 8.0f, py, px + pw, py + 28.0f);
+        RectF sbtn = RectF(px + dw_btn + 8.0f, py, px + pw, py + 28.0f);
         draw_rounded_box(rt, sbtn, 6.0f, mm_sfx_enabled_ ? rgba(0x1E3A3A) : rgba(0x1D2636),
                          mm_sfx_enabled_ ? theme_.accent_teal : rgba(0x314056), 1.0f);
-        draw_text(rt, mm_sfx_enabled_ ? L"\U0001F50A SFX: ON" : L"\U0001F50A SFX: OFF", fmt_center_.Get(), sbtn, rgba(0xE2F4F2));
+        draw_text(rt, mm_sfx_enabled_ ? L"\U0001F50A SFX: ON" : L"\U0001F50A SFX: OFF", fmt_center_.get(), sbtn, rgba(0xE2F4F2));
         add_hit(collect_hits, sbtn, "mm_tog_sfx", [this]() {
             mm_sfx_enabled_ = !mm_sfx_enabled_;
-            InvalidateRect(hwnd_, nullptr, FALSE);
+            invalidate();
         });
 
         // Bottom Launch Buttons
         float by = panel.bottom - 18.0f;
-        D2D1_RECT_F pro_btn = D2D1::RectF(px, by - 34.0f, px + pw, by);
+        RectF pro_btn = RectF(px, by - 34.0f, px + pw, by);
         draw_rounded_box(rt, pro_btn, 8.0f, is_hovered("mm_prologue") ? rgba(0x283548) : rgba(0x1D2636), rgba(0x3E506B), 1.0f);
-        draw_text(rt, L"Read 1995 Prologue Story", fmt_center_.Get(), pro_btn, rgba(0xDCE4EF));
+        draw_text(rt, L"Read 1995 Prologue Story", fmt_center_.get(), pro_btn, rgba(0xDCE4EF));
         add_hit(collect_hits, pro_btn, "mm_prologue", [this]() {
             play_ui_click();
             mm_prologue_page_ = 0;
             mm_phase_ = MindMazePhase::Prologue;
             mm_play_music("INTRO.MID");
-            InvalidateRect(hwnd_, nullptr, FALSE);
+            invalidate();
         });
         by -= 42.0f;
 
         if (mm_has_active_quest_) {
-            D2D1_RECT_F res_btn = D2D1::RectF(px, by - 36.0f, px + pw, by);
+            RectF res_btn = RectF(px, by - 36.0f, px + pw, by);
             draw_rounded_box(rt, res_btn, 8.0f, is_hovered("mm_resume") ? theme_.accent_teal_hover : theme_.accent_teal);
-            draw_text(rt, L"Resume Active Quest  \u2192", fmt_center_.Get(), res_btn, rgba(0xFFFFFF));
+            draw_text(rt, L"Resume Active Quest  \u2192", fmt_center_.get(), res_btn, rgba(0xFFFFFF));
             add_hit(collect_hits, res_btn, "mm_resume", [this]() {
                 play_ui_click();
                 mm_phase_ = mm_active_q_ ? MindMazePhase::Question : MindMazePhase::Exploring;
-                InvalidateRect(hwnd_, nullptr, FALSE);
+                invalidate();
             });
             by -= 44.0f;
         }
 
-        D2D1_RECT_F go_btn = D2D1::RectF(px, by - 42.0f, px + pw, by);
+        RectF go_btn = RectF(px, by - 42.0f, px + pw, by);
         draw_rounded_box(rt, go_btn, 8.0f, is_hovered("mm_enter_go") ? rgba(0xECC06A) : theme_.accent_gold);
-        draw_text(rt, L"\u2694  Enter Castle MindMaze", fmt_center_.Get(), go_btn, rgba(0x11151C));
+        draw_text(rt, L"\u2694  Enter Castle MindMaze", fmt_center_.get(), go_btn, rgba(0x11151C));
         add_hit(collect_hits, go_btn, "mm_enter_go", [this]() {
             mm_play_sfx("DOOROPEN.WAV");
             mm_start_new_game(true);
@@ -4035,49 +3818,49 @@ void EncartaApp::render_mindmaze_view(ID2D1RenderTarget* rt, float x, float y, f
     if (mm_phase_ == MindMazePhase::Prologue) {
         float cw = std::min(780.0f, w - pad * 2.0f);
         float ch = std::min(680.0f, h - pad * 2.0f);
-        D2D1_RECT_F card = D2D1::RectF(x + (w - cw) * 0.5f, y + (h - ch) * 0.5f,
+        RectF card = RectF(x + (w - cw) * 0.5f, y + (h - ch) * 0.5f,
                                        x + (w + cw) * 0.5f, y + (h + ch) * 0.5f);
         draw_rounded_box(rt, card, 14.0f, rgba(0x161D29), theme_.accent_gold, 1.4f);
 
         wchar_t phdr[64];
         std::swprintf(phdr, 64, L"MINDMAZE PROLOGUE  \u00B7  PAGE %d OF 2", mm_prologue_page_ + 1);
-        draw_text(rt, phdr, fmt_ui_small_.Get(), D2D1::RectF(card.left + 22, card.top + 16, card.right - 22, card.top + 36), theme_.accent_gold);
+        draw_text(rt, phdr, fmt_ui_small_.get(), RectF(card.left + 22, card.top + 16, card.right - 22, card.top + 36), theme_.accent_gold);
 
         std::string sname = (mm_prologue_page_ == 0) ? "OPEN1.DI$" : "OPEN2.DI$";
-        ComPtr<ID2D1Bitmap> pbmp = get_mm_bmp("mm_bag:" + sname + ":" + std::to_string(scale), [&](ImageBGRA& out) {
+        BitmapPtr pbmp = get_mm_bmp("mm_bag:" + sname + ":" + std::to_string(scale), [&](ImageBGRA& out) {
             return mm.load_bag_image(sname, out, false, remaster_2x_);
         });
         if (pbmp) {
-            D2D1_SIZE_F ps = pbmp->GetSize();
+            SizeF ps = pbmp->size();
             float aw = cw - 48.0f, ah = ch - 118.0f;
             float s = std::min(aw / std::max(1.0f, ps.width), ah / std::max(1.0f, ps.height));
             float dw = ps.width * s, dh = ps.height * s;
-            D2D1_RECT_F dst = D2D1::RectF(card.left + (cw - dw) * 0.5f, card.top + 44.0f + (ah - dh) * 0.5f,
+            RectF dst = RectF(card.left + (cw - dw) * 0.5f, card.top + 44.0f + (ah - dh) * 0.5f,
                                           card.left + (cw + dw) * 0.5f, card.top + 44.0f + (ah + dh) * 0.5f);
-            rt->DrawBitmap(pbmp.Get(), dst, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
-            rt->DrawRectangle(dst, brush(rt, rgba(0xDFAD52, 0.5f)), 1.2f);
+            rt->draw_bitmap(pbmp.get(), dst, 1.0f);
+            rt->draw_rect(dst, rgba(0xDFAD52, 0.5f), 1.2f);
         }
 
         float by = card.bottom - 52.0f;
-        D2D1_RECT_F back_b = D2D1::RectF(card.left + 22, by, card.left + 150, by + 34);
+        RectF back_b = RectF(card.left + 22, by, card.left + 150, by + 34);
         draw_rounded_box(rt, back_b, 7.0f, rgba(0x212B3B), rgba(0x3B4B64), 1.0f);
-        draw_text(rt, mm_prologue_page_ == 0 ? L"\u2190 Back to Title" : L"\u2190 Page 1", fmt_center_.Get(), back_b, rgba(0xDCE4EF));
+        draw_text(rt, mm_prologue_page_ == 0 ? L"\u2190 Back to Title" : L"\u2190 Page 1", fmt_center_.get(), back_b, rgba(0xDCE4EF));
         add_hit(collect_hits, back_b, "mm_pro_back", [this]() {
             play_ui_click();
             if (mm_prologue_page_ > 0) --mm_prologue_page_;
             else mm_phase_ = MindMazePhase::Title;
-            InvalidateRect(hwnd_, nullptr, FALSE);
+            invalidate();
         });
 
-        D2D1_RECT_F next_b = D2D1::RectF(card.right - 210, by, card.right - 22, by + 34);
+        RectF next_b = RectF(card.right - 210, by, card.right - 22, by + 34);
         draw_rounded_box(rt, next_b, 7.0f, is_hovered("mm_pro_next") ? rgba(0xECC06A) : theme_.accent_gold);
         draw_text(rt, mm_prologue_page_ == 0 ? L"Next Page  \u2192" : L"Enter Castle Atrium  \u2192",
-                  fmt_center_.Get(), next_b, rgba(0x11151C));
+                  fmt_center_.get(), next_b, rgba(0x11151C));
         add_hit(collect_hits, next_b, "mm_pro_next", [this]() {
             play_ui_click();
             if (mm_prologue_page_ == 0) mm_prologue_page_ = 1;
             else mm_start_new_game(true);
-            InvalidateRect(hwnd_, nullptr, FALSE);
+            invalidate();
         });
         return;
     }
@@ -4088,38 +3871,38 @@ void EncartaApp::render_mindmaze_view(ID2D1RenderTarget* rt, float x, float y, f
     if (mm_phase_ == MindMazePhase::Atrium) {
         float cw = std::min(1060.0f, w - pad * 2.0f);
         float ch = std::min(680.0f, h - pad * 2.0f);
-        D2D1_RECT_F card = D2D1::RectF(x + (w - cw) * 0.5f, y + (h - ch) * 0.5f,
+        RectF card = RectF(x + (w - cw) * 0.5f, y + (h - ch) * 0.5f,
                                        x + (w + cw) * 0.5f, y + (h + ch) * 0.5f);
         draw_rounded_box(rt, card, 14.0f, rgba(0x151C28), theme_.accent_gold, 1.4f);
 
         MindMazeAward aw = MindMazeEngine::award_for_score(mm_score_);
-        draw_text(rt, L"CASTLE MINDMAZE ATRIUM  \u00B7  CLICK THE STAIRS OR BEGIN EXPEDITION", fmt_ui_small_.Get(),
-                  D2D1::RectF(card.left + 22, card.top + 14, card.right - 160, card.top + 34), theme_.accent_gold);
+        draw_text(rt, L"CASTLE MINDMAZE ATRIUM  \u00B7  CLICK THE STAIRS OR BEGIN EXPEDITION", fmt_ui_small_.get(),
+                  RectF(card.left + 22, card.top + 14, card.right - 160, card.top + 34), theme_.accent_gold);
 
-        D2D1_RECT_F tbtn = D2D1::RectF(card.right - 140, card.top + 10, card.right - 18, card.top + 36);
+        RectF tbtn = RectF(card.right - 140, card.top + 10, card.right - 18, card.top + 36);
         draw_rounded_box(rt, tbtn, 6.0f, is_hovered("mm_atr_title") ? rgba(0x273449) : rgba(0x1C2534), rgba(0x364760), 1.0f);
-        draw_text(rt, L"Quest Setup", fmt_center_.Get(), tbtn, rgba(0xD2DCEB));
+        draw_text(rt, L"Quest Setup", fmt_center_.get(), tbtn, rgba(0xD2DCEB));
         add_hit(collect_hits, tbtn, "mm_atr_title", [this]() {
             play_ui_click();
             mm_phase_ = MindMazePhase::Title;
-            InvalidateRect(hwnd_, nullptr, FALSE);
+            invalidate();
         });
 
-        ComPtr<ID2D1Bitmap> abmp = get_mm_bmp("mm_bag:ATRIUM.DI$:" + std::to_string(scale), [&](ImageBGRA& out) {
+        BitmapPtr abmp = get_mm_bmp("mm_bag:ATRIUM.DI$:" + std::to_string(scale), [&](ImageBGRA& out) {
             return mm.load_bag_image("ATRIUM.DI$", out, false, remaster_2x_);
         });
         if (abmp) {
-            D2D1_SIZE_F as = abmp->GetSize();
+            SizeF as = abmp->size();
             float mw = cw - 40.0f, mh = ch - 184.0f;
             float s = std::min(mw / std::max(1.0f, as.width), mh / std::max(1.0f, as.height));
             float dw = as.width * s, dh = as.height * s;
-            D2D1_RECT_F dst = D2D1::RectF(card.left + (cw - dw) * 0.5f, card.top + 44.0f + (mh - dh) * 0.5f,
+            RectF dst = RectF(card.left + (cw - dw) * 0.5f, card.top + 44.0f + (mh - dh) * 0.5f,
                                           card.left + (cw + dw) * 0.5f, card.top + 44.0f + (mh + dh) * 0.5f);
-            rt->DrawBitmap(abmp.Get(), dst, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
-            rt->DrawRectangle(dst, brush(rt, rgba(0xDFAD52, 0.55f)), 1.2f);
+            rt->draw_bitmap(abmp.get(), dst, 1.0f);
+            rt->draw_rect(dst, rgba(0xDFAD52, 0.55f), 1.2f);
 
             // Clickable glowing stairs portal right over the Atrium stone staircase!
-            D2D1_RECT_F stairs = D2D1::RectF(
+            RectF stairs = RectF(
                 dst.left + dw * 0.38f, dst.top + dh * 0.04f,
                 dst.left + dw * 0.54f, dst.top + dh * 0.65f);
             if (is_hovered("mm_atr_stairs")) {
@@ -4133,31 +3916,31 @@ void EncartaApp::render_mindmaze_view(ID2D1RenderTarget* rt, float x, float y, f
 
         // Bottom Atrium Progress & Action Footer
         float fy = card.bottom - 122.0f;
-        D2D1_RECT_F fbox = D2D1::RectF(card.left + 20, fy, card.right - 20, card.bottom - 18);
+        RectF fbox = RectF(card.left + 20, fy, card.right - 20, card.bottom - 18);
         draw_rounded_box(rt, fbox, 10.0f, rgba(0x101621), rgba(0x2A384D), 1.0f);
 
         wchar_t sline[160];
         std::swprintf(sline, 160, L"Rank: %s   \u00B7   Score: %d / 20,000   \u00B7   Floor %d of 3   \u00B7   Area: %s",
                       utf8_to_wide(aw.rank_title).c_str(), mm_score_, mm_floor_level_,
                       utf8_to_wide(MindMazeEngine::category_name(mm_cat_filter_)).c_str());
-        draw_text(rt, sline, fmt_ui_bold_.Get(), D2D1::RectF(fbox.left + 18, fbox.top + 14, fbox.right - 240, fbox.top + 36), rgba(0xFAF7F0));
+        draw_text(rt, sline, fmt_ui_bold_.get(), RectF(fbox.left + 18, fbox.top + 14, fbox.right - 240, fbox.top + 36), rgba(0xFAF7F0));
 
         // Progress bar toward Master Scholar (20,000 pts)
         float bar_w = std::max(180.0f, (fbox.right - fbox.left) - 270.0f);
-        D2D1_RECT_F track = D2D1::RectF(fbox.left + 18, fbox.top + 44, fbox.left + 18 + bar_w, fbox.top + 56);
+        RectF track = RectF(fbox.left + 18, fbox.top + 44, fbox.left + 18 + bar_w, fbox.top + 56);
         draw_rounded_box(rt, track, 6.0f, rgba(0x1E2736));
         float pct = std::clamp(static_cast<float>(mm_score_) / 20000.0f, 0.0f, 1.0f);
         if (pct > 0.005f) {
-            draw_rounded_box(rt, D2D1::RectF(track.left, track.top, track.left + bar_w * pct, track.bottom), 6.0f, theme_.accent_gold);
+            draw_rounded_box(rt, RectF(track.left, track.top, track.left + bar_w * pct, track.bottom), 6.0f, theme_.accent_gold);
         }
         draw_text(rt, L"Click on the winding stone stairs to climb into Castle MindMaze and continue your quest.",
-                  fmt_caption_.Get(), D2D1::RectF(fbox.left + 18, fbox.top + 66, fbox.right - 240, fbox.bottom - 10), rgba(0xA4B3C7));
+                  fmt_caption_.get(), RectF(fbox.left + 18, fbox.top + 66, fbox.right - 240, fbox.bottom - 10), rgba(0xA4B3C7));
 
-        D2D1_RECT_F climb = D2D1::RectF(fbox.right - 224, fbox.top + 26, fbox.right - 16, fbox.bottom - 26);
+        RectF climb = RectF(fbox.right - 224, fbox.top + 26, fbox.right - 16, fbox.bottom - 26);
         draw_rounded_box(rt, climb, 8.0f, is_hovered("mm_atr_go") ? rgba(0xECC06A) : theme_.accent_gold);
         wchar_t clbl[64];
         std::swprintf(clbl, 64, L"Ascend to Floor %d  \u2192", mm_floor_level_);
-        draw_text(rt, clbl, fmt_center_.Get(), climb, rgba(0x11151C));
+        draw_text(rt, clbl, fmt_center_.get(), climb, rgba(0x11151C));
         add_hit(collect_hits, climb, "mm_atr_go", [this]() {
             mm_play_sfx("DOOROPEN.WAV");
             mm_enter_floor(mm_floor_level_);
@@ -4171,97 +3954,97 @@ void EncartaApp::render_mindmaze_view(ID2D1RenderTarget* rt, float x, float y, f
     if (mm_phase_ == MindMazePhase::Victory) {
         float cw = std::min(960.0f, w - pad * 2.0f);
         float ch = std::min(680.0f, h - pad * 2.0f);
-        D2D1_RECT_F card = D2D1::RectF(x + (w - cw) * 0.5f, y + (h - ch) * 0.5f,
+        RectF card = RectF(x + (w - cw) * 0.5f, y + (h - ch) * 0.5f,
                                        x + (w + cw) * 0.5f, y + (h + ch) * 0.5f);
         draw_rounded_box(rt, card, 14.0f, rgba(0x151C28), theme_.accent_gold, 1.8f);
 
         MindMazeAward aw = MindMazeEngine::award_for_score(mm_score_);
         wchar_t vhdr[96];
         std::swprintf(vhdr, 96, L"\u2605  ZORLOCK'S CURSE IS BROKEN!  \u00B7  EPILOGUE PAGE %d OF 6", mm_victory_page_ + 1);
-        draw_text(rt, vhdr, fmt_ui_small_.Get(), D2D1::RectF(card.left + 24, card.top + 16, card.right - 24, card.top + 36), theme_.accent_gold);
+        draw_text(rt, vhdr, fmt_ui_small_.get(), RectF(card.left + 24, card.top + 16, card.right - 24, card.top + 36), theme_.accent_gold);
 
         float left_col_w = cw * 0.55f;
         std::string ename = "END" + std::to_string(mm_victory_page_ + 1) + ".DI$";
-        ComPtr<ID2D1Bitmap> ebmp = get_mm_bmp("mm_bag:" + ename + ":" + std::to_string(scale), [&](ImageBGRA& out) {
+        BitmapPtr ebmp = get_mm_bmp("mm_bag:" + ename + ":" + std::to_string(scale), [&](ImageBGRA& out) {
             return mm.load_bag_image(ename, out, false, remaster_2x_);
         });
-        D2D1_RECT_F img_box = D2D1::RectF(card.left + 22, card.top + 44, card.left + 22 + left_col_w, card.bottom - 70);
+        RectF img_box = RectF(card.left + 22, card.top + 44, card.left + 22 + left_col_w, card.bottom - 70);
         draw_rounded_box(rt, img_box, 10.0f, rgba(0x0D121B), rgba(0x314056), 1.0f);
         if (ebmp) {
-            D2D1_SIZE_F es = ebmp->GetSize();
+            SizeF es = ebmp->size();
             float aw_i = (img_box.right - img_box.left) - 16.0f, ah_i = (img_box.bottom - img_box.top) - 16.0f;
             float s = std::min(aw_i / std::max(1.0f, es.width), ah_i / std::max(1.0f, es.height));
             float dw = es.width * s, dh = es.height * s;
-            D2D1_RECT_F dst = D2D1::RectF(img_box.left + ((img_box.right - img_box.left) - dw) * 0.5f,
+            RectF dst = RectF(img_box.left + ((img_box.right - img_box.left) - dw) * 0.5f,
                                           img_box.top + ((img_box.bottom - img_box.top) - dh) * 0.5f,
                                           img_box.left + ((img_box.right - img_box.left) + dw) * 0.5f,
                                           img_box.top + ((img_box.bottom - img_box.top) + dh) * 0.5f);
-            rt->DrawBitmap(ebmp.Get(), dst, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+            rt->draw_bitmap(ebmp.get(), dst, 1.0f);
         }
 
         // Right Victory Summary & Award Emblem
         float rx = img_box.right + 20.0f;
         float rw = card.right - 22.0f - rx;
         float ry = card.top + 48.0f;
-        draw_text(rt, L"Victory in Castle MindMaze", fmt_h1_.Get(), D2D1::RectF(rx, ry, rx + rw, ry + 34), rgba(0xFAF7F0));
+        draw_text(rt, L"Victory in Castle MindMaze", fmt_h1_.get(), RectF(rx, ry, rx + rw, ry + 34), rgba(0xFAF7F0));
         ry += 40.0f;
         std::wstring vmsg = EncartaDatabase::cp1252_to_wide(mm.victory_message());
         if (vmsg.empty()) vmsg = L"Congratulations, traveler! The curse has been broken!";
-        draw_text(rt, vmsg, fmt_body_.Get(), D2D1::RectF(rx, ry, rx + rw, ry + 180.0f), rgba(0xD2DCEB));
+        draw_text(rt, vmsg, fmt_body_.get(), RectF(rx, ry, rx + rw, ry + 180.0f), rgba(0xD2DCEB));
         ry += 188.0f;
 
-        D2D1_RECT_F aw_card = D2D1::RectF(rx, ry, rx + rw, ry + 132.0f);
+        RectF aw_card = RectF(rx, ry, rx + rw, ry + 132.0f);
         draw_rounded_box(rt, aw_card, 10.0f, rgba(0x101722), theme_.accent_gold, 1.2f);
-        draw_text(rt, L"FINAL ROYAL AWARD", fmt_ui_small_.Get(), D2D1::RectF(aw_card.left + 14, aw_card.top + 10, aw_card.right - 14, aw_card.top + 28), theme_.accent_gold);
-        draw_text(rt, utf8_to_wide(aw.rank_title), fmt_h2_.Get(), D2D1::RectF(aw_card.left + 14, aw_card.top + 32, aw_card.right - 84, aw_card.top + 62), rgba(0xFFFFFF));
+        draw_text(rt, L"FINAL ROYAL AWARD", fmt_ui_small_.get(), RectF(aw_card.left + 14, aw_card.top + 10, aw_card.right - 14, aw_card.top + 28), theme_.accent_gold);
+        draw_text(rt, utf8_to_wide(aw.rank_title), fmt_h2_.get(), RectF(aw_card.left + 14, aw_card.top + 32, aw_card.right - 84, aw_card.top + 62), rgba(0xFFFFFF));
         int acc = (mm_answered_total_ > 0) ? (mm_answered_correct_ * 100 / mm_answered_total_) : 100;
         wchar_t fstats[128];
         std::swprintf(fstats, 128, L"Score: %d pts\nAnswered: %d / %d (%d%%)", mm_score_, mm_answered_correct_, mm_answered_total_, acc);
-        draw_text(rt, fstats, fmt_caption_.Get(), D2D1::RectF(aw_card.left + 14, aw_card.top + 66, aw_card.right - 84, aw_card.bottom - 10), rgba(0xB8C4D4));
+        draw_text(rt, fstats, fmt_caption_.get(), RectF(aw_card.left + 14, aw_card.top + 66, aw_card.right - 84, aw_card.bottom - 10), rgba(0xB8C4D4));
 
         if (!aw.sprite_stream.empty()) {
-            ComPtr<ID2D1Bitmap> abmp = get_mm_bmp("mm_aw:" + aw.sprite_stream, [&](ImageBGRA& out) {
+            BitmapPtr abmp = get_mm_bmp("mm_aw:" + aw.sprite_stream, [&](ImageBGRA& out) {
                 return mm.load_bag_image(aw.sprite_stream, out, true, false);
             });
             if (abmp) {
-                D2D1_RECT_F med = D2D1::RectF(aw_card.right - 92.0f, aw_card.top + 20.0f,
+                RectF med = RectF(aw_card.right - 92.0f, aw_card.top + 20.0f,
                                               aw_card.right - 14.0f, aw_card.bottom - 20.0f);
                 draw_rounded_box(rt, med, 10.0f, rgba(0x182232), rgba(0xDFAD52, 0.50f), 1.0f);
-                D2D1_SIZE_F as = abmp->GetSize();
+                SizeF as = abmp->size();
                 float s = std::min(62.0f / std::max(1.0f, as.width), 76.0f / std::max(1.0f, as.height));
                 float dw = as.width * s, dh = as.height * s;
-                rt->DrawBitmap(abmp.Get(), D2D1::RectF(
+                rt->draw_bitmap(abmp.get(), RectF(
                                    med.left + ((med.right - med.left) - dw) * 0.5f,
                                    med.top + ((med.bottom - med.top) - dh) * 0.5f,
                                    med.left + ((med.right - med.left) + dw) * 0.5f,
                                    med.top + ((med.bottom - med.top) + dh) * 0.5f),
-                               1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                               1.0f);
             }
         }
 
         // Epilogue Page Nav + Play Again
         float by = card.bottom - 52.0f;
-        D2D1_RECT_F prev_b = D2D1::RectF(card.left + 22, by, card.left + 142, by + 34);
+        RectF prev_b = RectF(card.left + 22, by, card.left + 142, by + 34);
         draw_rounded_box(rt, prev_b, 7.0f, rgba(0x212B3B), rgba(0x3B4B64), 1.0f);
-        draw_text(rt, L"\u2190 Prev Page", fmt_center_.Get(), prev_b, mm_victory_page_ > 0 ? rgba(0xFFFFFF) : rgba(0x5B6980));
+        draw_text(rt, L"\u2190 Prev Page", fmt_center_.get(), prev_b, mm_victory_page_ > 0 ? rgba(0xFFFFFF) : rgba(0x5B6980));
         if (mm_victory_page_ > 0) {
-            add_hit(collect_hits, prev_b, "mm_vic_prev", [this]() { play_ui_click(); --mm_victory_page_; InvalidateRect(hwnd_, nullptr, FALSE); });
+            add_hit(collect_hits, prev_b, "mm_vic_prev", [this]() { play_ui_click(); --mm_victory_page_; invalidate(); });
         }
 
-        D2D1_RECT_F next_b = D2D1::RectF(card.left + 152, by, card.left + 272, by + 34);
+        RectF next_b = RectF(card.left + 152, by, card.left + 272, by + 34);
         draw_rounded_box(rt, next_b, 7.0f, rgba(0x212B3B), rgba(0x3B4B64), 1.0f);
-        draw_text(rt, L"Next Page \u2192", fmt_center_.Get(), next_b, mm_victory_page_ < 5 ? rgba(0xFFFFFF) : rgba(0x5B6980));
+        draw_text(rt, L"Next Page \u2192", fmt_center_.get(), next_b, mm_victory_page_ < 5 ? rgba(0xFFFFFF) : rgba(0x5B6980));
         if (mm_victory_page_ < 5) {
-            add_hit(collect_hits, next_b, "mm_vic_next", [this]() { play_ui_click(); ++mm_victory_page_; InvalidateRect(hwnd_, nullptr, FALSE); });
+            add_hit(collect_hits, next_b, "mm_vic_next", [this]() { play_ui_click(); ++mm_victory_page_; invalidate(); });
         }
 
-        D2D1_RECT_F new_b = D2D1::RectF(card.right - 220, by, card.right - 22, by + 34);
+        RectF new_b = RectF(card.right - 220, by, card.right - 22, by + 34);
         draw_rounded_box(rt, new_b, 7.0f, is_hovered("mm_vic_new") ? rgba(0xECC06A) : theme_.accent_gold);
-        draw_text(rt, L"\u2694  Start New Quest", fmt_center_.Get(), new_b, rgba(0x11151C));
+        draw_text(rt, L"\u2694  Start New Quest", fmt_center_.get(), new_b, rgba(0x11151C));
         add_hit(collect_hits, new_b, "mm_vic_new", [this]() {
             play_ui_click();
             mm_phase_ = MindMazePhase::Title;
-            InvalidateRect(hwnd_, nullptr, FALSE);
+            invalidate();
         });
         return;
     }
@@ -4275,49 +4058,49 @@ void EncartaApp::render_mindmaze_view(ID2D1RenderTarget* rt, float x, float y, f
 
     // 1. Top Castle Status Strip
     float bar_h = 46.0f;
-    D2D1_RECT_F top_bar = D2D1::RectF(x + pad, y + 12.0f, x + w - pad, y + 12.0f + bar_h);
+    RectF top_bar = RectF(x + pad, y + 12.0f, x + w - pad, y + 12.0f + bar_h);
     draw_rounded_box(rt, top_bar, 10.0f, rgba(0x151D2B), theme_.accent_gold, 1.1f);
 
     wchar_t fl_lbl[48];
     std::swprintf(fl_lbl, 48, L"FLOOR %d OF 3", mm_floor_level_);
-    D2D1_RECT_F fl_pill = D2D1::RectF(top_bar.left + 10, top_bar.top + 8, top_bar.left + 114, top_bar.bottom - 8);
+    RectF fl_pill = RectF(top_bar.left + 10, top_bar.top + 8, top_bar.left + 114, top_bar.bottom - 8);
     draw_rounded_box(rt, fl_pill, 6.0f, theme_.accent_gold);
-    draw_text(rt, fl_lbl, fmt_center_.Get(), fl_pill, rgba(0x11151C));
+    draw_text(rt, fl_lbl, fmt_center_.get(), fl_pill, rgba(0x11151C));
 
     wchar_t sc_lbl[128];
     std::swprintf(sc_lbl, 128, L"Score: %d / 20,000   \u00B7   %s", mm_score_, utf8_to_wide(cur_aw.rank_title).c_str());
-    draw_text(rt, sc_lbl, fmt_ui_bold_.Get(), D2D1::RectF(fl_pill.right + 14, top_bar.top + 6, top_bar.left + 440, top_bar.bottom - 6), rgba(0xFAF7F0));
+    draw_text(rt, sc_lbl, fmt_ui_bold_.get(), RectF(fl_pill.right + 14, top_bar.top + 6, top_bar.left + 440, top_bar.bottom - 6), rgba(0xFAF7F0));
 
     // Matches Flame Pips Indicator (10 matches!)
     float mx_p = std::max(top_bar.left + 446.0f, (top_bar.left + top_bar.right) * 0.5f - 60.0f);
     if (mx_p + 230.0f < top_bar.right - 220.0f) {
         wchar_t mlbl[48];
         std::swprintf(mlbl, 48, L"\U0001F525 %d Matches", mm_matches_);
-        draw_text(rt, mlbl, fmt_ui_bold_.Get(), D2D1::RectF(mx_p, top_bar.top + 6, mx_p + 106, top_bar.bottom - 6),
+        draw_text(rt, mlbl, fmt_ui_bold_.get(), RectF(mx_p, top_bar.top + 6, mx_p + 106, top_bar.bottom - 6),
                   mm_matches_ <= 2 ? rgba(0xF87171) : theme_.accent_gold);
         for (int i = 0; i < 10; ++i) {
-            D2D1_ELLIPSE pip = D2D1::Ellipse(D2D1::Point2F(mx_p + 114.0f + i * 11.0f, (top_bar.top + top_bar.bottom) * 0.5f), 3.6f, 3.6f);
-            rt->FillEllipse(pip, brush(rt, (i < mm_matches_) ? theme_.accent_gold : rgba(0x2D384C)));
+            Ellipse pip = Ellipse(PointF(mx_p + 114.0f + i * 11.0f, (top_bar.top + top_bar.bottom) * 0.5f), 3.6f, 3.6f);
+            rt->fill_ellipse(pip, (i < mm_matches_) ? theme_.accent_gold : rgba(0x2D384C));
         }
     }
 
     // Right Bar Quick Buttons (MIDI toggle, Atrium, Setup)
     float rbx = top_bar.right - 10.0f;
     auto top_btn = [&](const std::string& id, const wchar_t* lbl, float bw, bool active, std::function<void()> cb) {
-        D2D1_RECT_F r = D2D1::RectF(rbx - bw, top_bar.top + 9, rbx, top_bar.bottom - 9);
+        RectF r = RectF(rbx - bw, top_bar.top + 9, rbx, top_bar.bottom - 9);
         draw_rounded_box(rt, r, 6.0f, active ? theme_.sidebar_active : (is_hovered(id) ? rgba(0x263247) : rgba(0x1C2534)),
                          active ? theme_.accent_teal : rgba(0x32425A), 1.0f);
-        draw_text(rt, lbl, fmt_center_.Get(), r, rgba(0xE2EBF6));
+        draw_text(rt, lbl, fmt_center_.get(), r, rgba(0xE2EBF6));
         add_hit(collect_hits, r, id, std::move(cb));
         rbx -= (bw + 6.0f);
     };
-    top_btn("mm_bar_setup", L"Setup", 58.0f, false, [this]() { play_ui_click(); mm_phase_ = MindMazePhase::Title; InvalidateRect(hwnd_, nullptr, FALSE); });
-    top_btn("mm_bar_atr",   L"Atrium", 64.0f, false, [this]() { play_ui_click(); mm_phase_ = MindMazePhase::Atrium; mm_play_music("ATRIUM.MID"); InvalidateRect(hwnd_, nullptr, FALSE); });
+    top_btn("mm_bar_setup", L"Setup", 58.0f, false, [this]() { play_ui_click(); mm_phase_ = MindMazePhase::Title; invalidate(); });
+    top_btn("mm_bar_atr",   L"Atrium", 64.0f, false, [this]() { play_ui_click(); mm_phase_ = MindMazePhase::Atrium; mm_play_music("ATRIUM.MID"); invalidate(); });
     top_btn("mm_bar_midi",  mm_music_enabled_ ? L"\u266B Music" : L"\u266B Muted", 76.0f, mm_music_enabled_, [this]() {
         mm_music_enabled_ = !mm_music_enabled_;
         if (!mm_music_enabled_) audio_.stop();
         else mm_play_music(mm_floor_level_ == 1 ? "BGLOOP1.MID" : (mm_floor_level_ == 2 ? "BGLOOP2.MID" : "BGLOOP3.MID"));
-        InvalidateRect(hwnd_, nullptr, FALSE);
+        invalidate();
     });
 
     // 2. Main Split: Center 1:1 Castle Chamber Stage + Right Castle HUD Column
@@ -4326,30 +4109,30 @@ void EncartaApp::render_mindmaze_view(ID2D1RenderTarget* rt, float x, float y, f
     float hud_w = 276.0f;
     float stage_w = std::max(360.0f, (w - pad * 2.0f) - hud_w - 14.0f);
 
-    D2D1_RECT_F stage_card = D2D1::RectF(x + pad, body_y, x + pad + stage_w, body_y + body_h);
-    D2D1_RECT_F hud_card   = D2D1::RectF(stage_card.right + 14.0f, body_y, x + w - pad, body_y + body_h);
+    RectF stage_card = RectF(x + pad, body_y, x + pad + stage_w, body_y + body_h);
+    RectF hud_card   = RectF(stage_card.right + 14.0f, body_y, x + w - pad, body_y + body_h);
     draw_rounded_box(rt, stage_card, 12.0f, rgba(0x131924), rgba(0x2B384E), 1.0f);
     draw_rounded_box(rt, hud_card,   12.0f, rgba(0x141B27), rgba(0x2B384E), 1.0f);
 
     // Reserve bottom drawer for Character Speech Bubble or Award Banner / Exploration Hint
     float drawer_h = 132.0f;
     float room_area_h = std::max(180.0f, body_h - drawer_h - 18.0f);
-    ComPtr<ID2D1Bitmap> room_bmp = get_mm_bmp(mm_room_bmp_key_, [&](ImageBGRA& out) {
+    BitmapPtr room_bmp = get_mm_bmp(mm_room_bmp_key_, [&](ImageBGRA& out) {
         return mm.compose_room_image(cur_room, out, mm_room_hotspots_, remaster_2x_);
     });
 
     if (room_bmp) {
-        D2D1_SIZE_F rs = room_bmp->GetSize();
+        SizeF rs = room_bmp->size();
         float aw = stage_w - 24.0f;
         float ah = room_area_h - 16.0f;
         float s = std::min(aw / std::max(1.0f, rs.width), ah / std::max(1.0f, rs.height));
         float dw = rs.width * s, dh = rs.height * s;
         float ox = stage_card.left + (stage_w - dw) * 0.5f;
         float oy = stage_card.top + 12.0f + (ah - dh) * 0.5f;
-        mm_stage_dst_ = D2D1::RectF(ox, oy, ox + dw, oy + dh);
+        mm_stage_dst_ = RectF(ox, oy, ox + dw, oy + dh);
 
-        rt->DrawBitmap(room_bmp.Get(), mm_stage_dst_, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
-        rt->DrawRectangle(mm_stage_dst_, brush(rt, rgba(0xDFAD52, 0.55f)), 1.5f);
+        rt->draw_bitmap(room_bmp.get(), mm_stage_dst_, 1.0f);
+        rt->draw_rect(mm_stage_dst_, rgba(0xDFAD52, 0.55f), 1.5f);
 
         // Render glowing interactive Door / Character / Painting hotspot highlight on hover!
         if (mm_phase_ == MindMazePhase::Exploring && mm_hover_hotspot_ >= 0 &&
@@ -4357,49 +4140,49 @@ void EncartaApp::render_mindmaze_view(ID2D1RenderTarget* rt, float x, float y, f
             const auto& hs = mm_room_hotspots_[mm_hover_hotspot_];
             float sx_h = dw / static_cast<float>(MindMazeEngine::kRoomWidth);
             float sy_h = dh / static_cast<float>(MindMazeEngine::kRoomHeight);
-            D2D1_RECT_F hr = D2D1::RectF(ox + hs.x1 * sx_h, oy + hs.y1 * sy_h, ox + hs.x2 * sx_h, oy + hs.y2 * sy_h);
-            D2D1_COLOR_F hcol = (hs.kind == MindMazeHotspotKind::Character) ? theme_.accent_teal : theme_.accent_gold;
-            draw_rounded_box(rt, hr, 6.0f, D2D1::ColorF(hcol.r, hcol.g, hcol.b, 0.16f), hcol, 2.2f);
+            RectF hr = RectF(ox + hs.x1 * sx_h, oy + hs.y1 * sy_h, ox + hs.x2 * sx_h, oy + hs.y2 * sy_h);
+            Color hcol = (hs.kind == MindMazeHotspotKind::Character) ? theme_.accent_teal : theme_.accent_gold;
+            draw_rounded_box(rt, hr, 6.0f, Color(hcol.r, hcol.g, hcol.b, 0.16f), hcol, 2.2f);
 
             std::wstring tip = utf8_to_wide(hs.label);
             float tw = std::min(280.0f, std::max(110.0f, static_cast<float>(tip.size()) * 7.4f + 22.0f));
             float tx = std::clamp(mouse_x_ + 14.0f, mm_stage_dst_.left + 8.0f, mm_stage_dst_.right - tw - 8.0f);
             float ty = std::clamp(mouse_y_ - 34.0f, mm_stage_dst_.top + 8.0f, mm_stage_dst_.bottom - 34.0f);
-            D2D1_RECT_F tr = D2D1::RectF(tx, ty, tx + tw, ty + 28.0f);
+            RectF tr = RectF(tx, ty, tx + tw, ty + 28.0f);
             draw_rounded_box(rt, tr, 6.0f, rgba(0x0E131D, 0.94f), hcol, 1.2f);
-            draw_text(rt, tip, fmt_center_.Get(), tr, rgba(0xFAF7F0));
+            draw_text(rt, tip, fmt_center_.get(), tr, rgba(0xFAF7F0));
         }
 
         // Subtle permanent golden indicator over Tower Stairs so players spot their floor goal immediately!
         if (cur_room.is_tower && mm_phase_ == MindMazePhase::Exploring) {
-            D2D1_RECT_F tbadge = D2D1::RectF(ox + dw * 0.5f - 105.0f, oy + 10.0f, ox + dw * 0.5f + 105.0f, oy + 36.0f);
+            RectF tbadge = RectF(ox + dw * 0.5f - 105.0f, oy + 10.0f, ox + dw * 0.5f + 105.0f, oy + 36.0f);
             draw_rounded_box(rt, tbadge, 13.0f, rgba(0x111722, 0.90f), theme_.accent_gold, 1.4f);
             draw_text(rt, mm_floor_level_ < 3 ? L"\u2605 Tower Stairs to Next Floor" : L"\u2605 Royal Throne Room Stairs!",
-                      fmt_center_.Get(), tbadge, theme_.accent_gold);
+                      fmt_center_.get(), tbadge, theme_.accent_gold);
         }
     }
 
     // Bottom Speech Bubble / Award Notification / Exploration Tip Drawer
-    D2D1_RECT_F drawer = D2D1::RectF(stage_card.left + 12, stage_card.bottom - drawer_h - 10,
+    RectF drawer = RectF(stage_card.left + 12, stage_card.bottom - drawer_h - 10,
                                      stage_card.right - 12, stage_card.bottom - 10);
     if (!mm_award_banner_.empty()) {
         draw_rounded_box(rt, drawer, 10.0f, rgba(0x1E261A), theme_.accent_gold, 1.6f);
-        draw_text(rt, L"\u2605  ROYAL COMMENDATION", fmt_ui_small_.Get(), D2D1::RectF(drawer.left + 16, drawer.top + 12, drawer.right - 90, drawer.top + 30), theme_.accent_gold);
-        draw_text(rt, utf8_to_wide(mm_award_banner_), fmt_h2_.Get(), D2D1::RectF(drawer.left + 16, drawer.top + 36, drawer.right - 90, drawer.bottom - 14), rgba(0xFAF7F0));
-        D2D1_RECT_F okb = D2D1::RectF(drawer.right - 84, drawer.top + 46, drawer.right - 14, drawer.top + 80);
+        draw_text(rt, L"\u2605  ROYAL COMMENDATION", fmt_ui_small_.get(), RectF(drawer.left + 16, drawer.top + 12, drawer.right - 90, drawer.top + 30), theme_.accent_gold);
+        draw_text(rt, utf8_to_wide(mm_award_banner_), fmt_h2_.get(), RectF(drawer.left + 16, drawer.top + 36, drawer.right - 90, drawer.bottom - 14), rgba(0xFAF7F0));
+        RectF okb = RectF(drawer.right - 84, drawer.top + 46, drawer.right - 14, drawer.top + 80);
         draw_rounded_box(rt, okb, 6.0f, theme_.accent_gold);
-        draw_text(rt, L"Dismiss", fmt_center_.Get(), okb, rgba(0x11151C));
-        add_hit(collect_hits, okb, "mm_aw_ok", [this]() { mm_award_banner_.clear(); InvalidateRect(hwnd_, nullptr, FALSE); });
+        draw_text(rt, L"Dismiss", fmt_center_.get(), okb, rgba(0x11151C));
+        add_hit(collect_hits, okb, "mm_aw_ok", [this]() { mm_award_banner_.clear(); invalidate(); });
     } else if (mm_dialogue_open_) {
         draw_rounded_box(rt, drawer, 10.0f, rgba(0xF6EFE0), theme_.accent_gold, 1.6f);
-        draw_text(rt, utf8_to_wide(mm_dialogue_speaker_), fmt_ui_bold_.Get(),
-                  D2D1::RectF(drawer.left + 16, drawer.top + 10, drawer.right - 160, drawer.top + 30), rgba(0x0F5C56));
-        draw_text(rt, EncartaDatabase::cp1252_to_wide(mm_dialogue_text_), fmt_caption_.Get(),
-                  D2D1::RectF(drawer.left + 16, drawer.top + 32, drawer.right - 16, drawer.bottom - 10), rgba(0x1E242B));
-        D2D1_RECT_F cbtn = D2D1::RectF(drawer.right - 72, drawer.top + 8, drawer.right - 12, drawer.top + 28);
+        draw_text(rt, utf8_to_wide(mm_dialogue_speaker_), fmt_ui_bold_.get(),
+                  RectF(drawer.left + 16, drawer.top + 10, drawer.right - 160, drawer.top + 30), rgba(0x0F5C56));
+        draw_text(rt, EncartaDatabase::cp1252_to_wide(mm_dialogue_text_), fmt_caption_.get(),
+                  RectF(drawer.left + 16, drawer.top + 32, drawer.right - 16, drawer.bottom - 10), rgba(0x1E242B));
+        RectF cbtn = RectF(drawer.right - 72, drawer.top + 8, drawer.right - 12, drawer.top + 28);
         draw_rounded_box(rt, cbtn, 5.0f, rgba(0xE2D8C3));
-        draw_text(rt, L"Close", fmt_center_.Get(), cbtn, rgba(0x2D3748));
-        add_hit(collect_hits, cbtn, "mm_dlg_close", [this]() { mm_dialogue_open_ = false; InvalidateRect(hwnd_, nullptr, FALSE); });
+        draw_text(rt, L"Close", fmt_center_.get(), cbtn, rgba(0x2D3748));
+        add_hit(collect_hits, cbtn, "mm_dlg_close", [this]() { mm_dialogue_open_ = false; invalidate(); });
     } else {
         draw_rounded_box(rt, drawer, 10.0f, rgba(0x101621), rgba(0x253247), 1.0f);
         std::wstring room_desc = cur_room.is_tower
@@ -4407,8 +4190,8 @@ void EncartaApp::render_mindmaze_view(ID2D1RenderTarget* rt, float x, float y, f
             : (cur_room.style == MindMazeRoomStyle::ManyDoors ? L"The Room of Many Doors — choose a passage to test your knowledge."
             : (cur_room.style == MindMazeRoomStyle::Grating ? L"The Iron Grating Chamber — echoey footsteps rumble from below."
             : L"Click any oak doorway (or use Arrow Keys / WASD) to explore the castle. Click characters to hear their tale, or paintings to focus a subject!"));
-        draw_text(rt, L"CASTLE CHRONICLE", fmt_ui_small_.Get(), D2D1::RectF(drawer.left + 16, drawer.top + 14, drawer.right - 16, drawer.top + 32), theme_.accent_teal);
-        draw_text(rt, room_desc, fmt_body_.Get(), D2D1::RectF(drawer.left + 16, drawer.top + 36, drawer.right - 16, drawer.bottom - 14), rgba(0xC5D2E3));
+        draw_text(rt, L"CASTLE CHRONICLE", fmt_ui_small_.get(), RectF(drawer.left + 16, drawer.top + 14, drawer.right - 16, drawer.top + 32), theme_.accent_teal);
+        draw_text(rt, room_desc, fmt_body_.get(), RectF(drawer.left + 16, drawer.top + 36, drawer.right - 16, drawer.bottom - 14), rgba(0xC5D2E3));
     }
 
     // 3. Right Castle HUD Column (5x5 Mini-Map + Compass + Strike Match + Subject Focus + Award)
@@ -4416,13 +4199,13 @@ void EncartaApp::render_mindmaze_view(ID2D1RenderTarget* rt, float x, float y, f
     float hy = hud_card.top + 14.0f;
     float hw = hud_w - 28.0f;
 
-    draw_text(rt, L"CASTLE FLOOR MAP", fmt_ui_small_.Get(), D2D1::RectF(hx, hy, hx + hw, hy + 18), theme_.accent_gold);
+    draw_text(rt, L"CASTLE FLOOR MAP", fmt_ui_small_.get(), RectF(hx, hy, hx + hw, hy + 18), theme_.accent_gold);
     hy += 22.0f;
 
     // 5x5 Interactive Castle Labyrinth Mini-Map!
     float map_sz = std::min(hw, 198.0f);
     float map_x0 = hx + (hw - map_sz) * 0.5f;
-    D2D1_RECT_F mbox = D2D1::RectF(map_x0, hy, map_x0 + map_sz, hy + map_sz);
+    RectF mbox = RectF(map_x0, hy, map_x0 + map_sz, hy + map_sz);
     draw_rounded_box(rt, mbox, 8.0f, rgba(0x0B1018), rgba(0x2B384E), 1.0f);
 
     float cell_sz = (map_sz - 16.0f) / static_cast<float>(MindMazeEngine::kGridSize);
@@ -4443,108 +4226,108 @@ void EncartaApp::render_mindmaze_view(ID2D1RenderTarget* rt, float x, float y, f
             float cx0 = gx0 + gx * cell_sz + 4.0f;
             float cy0 = gy0 + gy * cell_sz + 4.0f;
             float cs = cell_sz - 8.0f;
-            D2D1_RECT_F cr = D2D1::RectF(cx0, cy0, cx0 + cs, cy0 + cs);
+            RectF cr = RectF(cx0, cy0, cx0 + cs, cy0 + cs);
             bool is_cur = (gx == mm_room_x_ && gy == mm_room_y_);
 
-            D2D1_COLOR_F fill = is_cur ? theme_.accent_gold
+            Color fill = is_cur ? theme_.accent_gold
                               : (r.visited ? rgba(0x1E6B64)
                               : (r.revealed ? rgba(0x2B394F) : rgba(0x17202F)));
-            D2D1_COLOR_F brd  = is_cur ? rgba(0xFFFFFF)
+            Color brd  = is_cur ? rgba(0xFFFFFF)
                               : (r.is_tower && (r.visited || r.revealed) ? theme_.accent_gold : rgba(0x475A75));
             draw_rounded_box(rt, cr, 4.0f, fill, brd, is_cur ? 1.8f : 1.0f);
 
             // Draw doorway connectors for visited/revealed rooms
             if (r.visited || r.revealed) {
                 float mx = cx0 + cs * 0.5f, my = cy0 + cs * 0.5f;
-                if (r.door_e) rt->DrawLine(D2D1::Point2F(cx0 + cs, my), D2D1::Point2F(cx0 + cs + 8, my), brush(rt, theme_.accent_gold), 2.0f);
-                if (r.door_s) rt->DrawLine(D2D1::Point2F(mx, cy0 + cs), D2D1::Point2F(mx, cy0 + cs + 8), brush(rt, theme_.accent_gold), 2.0f);
+                if (r.door_e) rt->draw_line(PointF(cx0 + cs, my), PointF(cx0 + cs + 8, my), theme_.accent_gold, 2.0f);
+                if (r.door_s) rt->draw_line(PointF(mx, cy0 + cs), PointF(mx, cy0 + cs + 8), theme_.accent_gold, 2.0f);
             }
             if (r.is_tower && (r.visited || r.revealed)) {
-                draw_text(rt, L"\u2605", fmt_center_.Get(), cr, is_cur ? rgba(0x11151C) : theme_.accent_gold);
+                draw_text(rt, L"\u2605", fmt_center_.get(), cr, is_cur ? rgba(0x11151C) : theme_.accent_gold);
             } else if (is_cur) {
-                draw_text(rt, L"\u25CF", fmt_center_.Get(), cr, rgba(0x11151C));
+                draw_text(rt, L"\u25CF", fmt_center_.get(), cr, rgba(0x11151C));
             }
         }
     }
     hy += map_sz + 14.0f;
 
     // Direction Buttons (N / W / E / S / Tower Stairs)
-    draw_text(rt, L"MOVE / DOORS (ARROWS OR CLICK)", fmt_ui_small_.Get(), D2D1::RectF(hx, hy, hx + hw, hy + 18), theme_.accent_teal);
+    draw_text(rt, L"MOVE / DOORS (ARROWS OR CLICK)", fmt_ui_small_.get(), RectF(hx, hy, hx + hw, hy + 18), theme_.accent_teal);
     hy += 22.0f;
     float bw3 = (hw - 8.0f) / 3.0f;
-    auto dir_btn = [&](const std::string& id, const wchar_t* lbl, D2D1_RECT_F r, bool enabled, bool gold, std::function<void()> cb) {
-        D2D1_COLOR_F bg = !enabled ? rgba(0x18202C)
+    auto dir_btn = [&](const std::string& id, const wchar_t* lbl, RectF r, bool enabled, bool gold, std::function<void()> cb) {
+        Color bg = !enabled ? rgba(0x18202C)
                         : (gold ? (is_hovered(id) ? rgba(0xECC06A) : theme_.accent_gold)
                                 : (is_hovered(id) ? theme_.accent_teal : rgba(0x202C3E)));
         draw_rounded_box(rt, r, 6.0f, bg, enabled ? (gold ? theme_.accent_gold : rgba(0x3B4E6B)) : rgba(0x222C3B), 1.0f);
-        draw_text(rt, lbl, fmt_center_.Get(), r, !enabled ? rgba(0x49566B) : (gold ? rgba(0x11151C) : rgba(0xFFFFFF)));
+        draw_text(rt, lbl, fmt_center_.get(), r, !enabled ? rgba(0x49566B) : (gold ? rgba(0x11151C) : rgba(0xFFFFFF)));
         if (enabled && mm_phase_ == MindMazePhase::Exploring) add_hit(collect_hits, r, id, std::move(cb));
     };
     dir_btn("mm_mv_n", cur_room.is_tower ? L"\u2605 Stairs" : L"\u25B2 North",
-            D2D1::RectF(hx + bw3 + 4.0f, hy, hx + bw3 * 2.0f + 4.0f, hy + 28.0f),
+            RectF(hx + bw3 + 4.0f, hy, hx + bw3 * 2.0f + 4.0f, hy + 28.0f),
             cur_room.door_n || cur_room.is_tower, cur_room.is_tower,
             [this, tw = cur_room.is_tower]() { mm_try_move(0, -1, tw); });
     dir_btn("mm_mv_w", L"\u25C0 West",
-            D2D1::RectF(hx, hy + 32.0f, hx + bw3, hy + 60.0f), cur_room.door_w, false, [this]() { mm_try_move(-1, 0, false); });
+            RectF(hx, hy + 32.0f, hx + bw3, hy + 60.0f), cur_room.door_w, false, [this]() { mm_try_move(-1, 0, false); });
     dir_btn("mm_mv_s", L"\u25BC South",
-            D2D1::RectF(hx + bw3 + 4.0f, hy + 32.0f, hx + bw3 * 2.0f + 4.0f, hy + 60.0f), cur_room.door_s, false, [this]() { mm_try_move(0, 1, false); });
+            RectF(hx + bw3 + 4.0f, hy + 32.0f, hx + bw3 * 2.0f + 4.0f, hy + 60.0f), cur_room.door_s, false, [this]() { mm_try_move(0, 1, false); });
     dir_btn("mm_mv_e", L"East \u25B6",
-            D2D1::RectF(hx + (bw3 + 4.0f) * 2.0f, hy + 32.0f, hx + hw, hy + 60.0f), cur_room.door_e, false, [this]() { mm_try_move(1, 0, false); });
+            RectF(hx + (bw3 + 4.0f) * 2.0f, hy + 32.0f, hx + hw, hy + 60.0f), cur_room.door_e, false, [this]() { mm_try_move(1, 0, false); });
     hy += 72.0f;
 
     // Strike a Match (Illuminate Mini-Map & Reveal Tower Stairs!)
     bool can_match = (mm_matches_ > 1 && mm_phase_ == MindMazePhase::Exploring);
-    D2D1_RECT_F match_btn = D2D1::RectF(hx, hy, hx + hw, hy + 32.0f);
+    RectF match_btn = RectF(hx, hy, hx + hw, hy + 32.0f);
     draw_rounded_box(rt, match_btn, 7.0f,
                      can_match ? (is_hovered("mm_match") ? rgba(0x3B2B18) : rgba(0x282016)) : rgba(0x181F2A),
                      can_match ? theme_.accent_gold : rgba(0x2A3546), 1.0f);
-    draw_text(rt, L"\U0001F525 Strike Match (Reveal Tower)", fmt_center_.Get(), match_btn,
+    draw_text(rt, L"\U0001F525 Strike Match (Reveal Tower)", fmt_center_.get(), match_btn,
               can_match ? theme_.accent_gold : rgba(0x526077));
     if (can_match) add_hit(collect_hits, match_btn, "mm_match", [this]() { mm_strike_match(); });
     hy += 42.0f;
 
     // Active Trivia Subject Focus Chip
     int eff_cat = (mm_painting_cat_override_ >= 0) ? mm_painting_cat_override_ : mm_cat_filter_;
-    draw_text(rt, L"NEXT QUESTION SUBJECT", fmt_ui_small_.Get(), D2D1::RectF(hx, hy, hx + hw, hy + 16), theme_.accent_teal);
+    draw_text(rt, L"NEXT QUESTION SUBJECT", fmt_ui_small_.get(), RectF(hx, hy, hx + hw, hy + 16), theme_.accent_teal);
     hy += 18.0f;
-    D2D1_RECT_F cbox = D2D1::RectF(hx, hy, hx + hw, hy + 28.0f);
+    RectF cbox = RectF(hx, hy, hx + hw, hy + 28.0f);
     draw_rounded_box(rt, cbox, 6.0f, rgba(0x1B2434), rgba(0x31425B), 1.0f);
     std::wstring cs = utf8_to_wide(MindMazeEngine::category_name(eff_cat));
-    draw_text(rt, cs, fmt_ui_small_.Get(), D2D1::RectF(cbox.left + 8, cbox.top, cbox.right - 22, cbox.bottom), rgba(0xE2ECF8));
+    draw_text(rt, cs, fmt_ui_small_.get(), RectF(cbox.left + 8, cbox.top, cbox.right - 22, cbox.bottom), rgba(0xE2ECF8));
     if (mm_painting_cat_override_ >= 0) {
-        D2D1_RECT_F xbtn = D2D1::RectF(cbox.right - 22, cbox.top + 4, cbox.right - 4, cbox.bottom - 4);
-        draw_text(rt, L"\u2715", fmt_center_.Get(), xbtn, theme_.accent_gold);
-        add_hit(collect_hits, xbtn, "mm_clr_pcat", [this]() { mm_painting_cat_override_ = -1; InvalidateRect(hwnd_, nullptr, FALSE); });
+        RectF xbtn = RectF(cbox.right - 22, cbox.top + 4, cbox.right - 4, cbox.bottom - 4);
+        draw_text(rt, L"\u2715", fmt_center_.get(), xbtn, theme_.accent_gold);
+        add_hit(collect_hits, xbtn, "mm_clr_pcat", [this]() { mm_painting_cat_override_ = -1; invalidate(); });
     }
     hy += 38.0f;
 
     // Award / Rank Card at bottom of HUD
     if (hy + 74.0f < hud_card.bottom - 8.0f) {
-        D2D1_RECT_F acard = D2D1::RectF(hx, hy, hx + hw, std::min(hud_card.bottom - 12.0f, hy + 88.0f));
+        RectF acard = RectF(hx, hy, hx + hw, std::min(hud_card.bottom - 12.0f, hy + 88.0f));
         draw_rounded_box(rt, acard, 8.0f, rgba(0x0E141E), rgba(0x33445E), 1.0f);
-        draw_text(rt, L"CURRENT AWARD", fmt_ui_small_.Get(), D2D1::RectF(acard.left + 10, acard.top + 8, acard.right - 64, acard.top + 24), theme_.accent_gold);
-        draw_text(rt, utf8_to_wide(cur_aw.rank_title), fmt_ui_bold_.Get(), D2D1::RectF(acard.left + 10, acard.top + 26, acard.right - 64, acard.top + 48), rgba(0xFFFFFF));
+        draw_text(rt, L"CURRENT AWARD", fmt_ui_small_.get(), RectF(acard.left + 10, acard.top + 8, acard.right - 64, acard.top + 24), theme_.accent_gold);
+        draw_text(rt, utf8_to_wide(cur_aw.rank_title), fmt_ui_bold_.get(), RectF(acard.left + 10, acard.top + 26, acard.right - 64, acard.top + 48), rgba(0xFFFFFF));
         int next_thr = (mm_score_ < 5000) ? 5000 : ((mm_score_ < 10000) ? 10000 : ((mm_score_ < 15000) ? 15000 : 20000));
         wchar_t nxt[64];
         std::swprintf(nxt, 64, L"Next Rank: %d pts", next_thr);
-        draw_text(rt, nxt, fmt_ui_small_.Get(), D2D1::RectF(acard.left + 10, acard.top + 52, acard.right - 64, acard.top + 70), rgba(0x94A3B8));
+        draw_text(rt, nxt, fmt_ui_small_.get(), RectF(acard.left + 10, acard.top + 52, acard.right - 64, acard.top + 70), rgba(0x94A3B8));
         if (!cur_aw.sprite_stream.empty()) {
-            ComPtr<ID2D1Bitmap> abmp = get_mm_bmp("mm_aw:" + cur_aw.sprite_stream, [&](ImageBGRA& out) {
+            BitmapPtr abmp = get_mm_bmp("mm_aw:" + cur_aw.sprite_stream, [&](ImageBGRA& out) {
                 return mm.load_bag_image(cur_aw.sprite_stream, out, true, false);
             });
             if (abmp) {
-                D2D1_RECT_F med = D2D1::RectF(acard.right - 64.0f, acard.top + 10.0f,
+                RectF med = RectF(acard.right - 64.0f, acard.top + 10.0f,
                                               acard.right - 10.0f, acard.bottom - 10.0f);
                 draw_rounded_box(rt, med, 8.0f, rgba(0x182232), rgba(0xDFAD52, 0.45f), 1.0f);
-                D2D1_SIZE_F as = abmp->GetSize();
+                SizeF as = abmp->size();
                 float s = std::min(42.0f / std::max(1.0f, as.width), 54.0f / std::max(1.0f, as.height));
                 float dw = as.width * s, dh = as.height * s;
-                rt->DrawBitmap(abmp.Get(), D2D1::RectF(
+                rt->draw_bitmap(abmp.get(), RectF(
                                    med.left + ((med.right - med.left) - dw) * 0.5f,
                                    med.top + ((med.bottom - med.top) - dh) * 0.5f,
                                    med.left + ((med.right - med.left) + dw) * 0.5f,
                                    med.top + ((med.bottom - med.top) + dh) * 0.5f),
-                               1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                               1.0f);
             }
         }
     }
@@ -4553,48 +4336,46 @@ void EncartaApp::render_mindmaze_view(ID2D1RenderTarget* rt, float x, float y, f
     // PHASE 5 OVERLAY: MINDMAZE TRIVIA QUESTION MODAL (Over Dimmed Chamber!)
     // ========================================================================
     if (mm_phase_ == MindMazePhase::Question && mm_active_q_) {
-        rt->FillRectangle(D2D1::RectF(x, y, x + w, y + h), brush(rt, rgba(0x070B12, 0.74f)));
+        rt->fill_rect(RectF(x, y, x + w, y + h), rgba(0x070B12, 0.74f));
 
         float mw = std::min(740.0f, w - 56.0f);
         float mh = std::min(530.0f, h - 56.0f);
-        D2D1_RECT_F modal = D2D1::RectF(x + (w - mw) * 0.5f, y + (h - mh) * 0.5f,
+        RectF modal = RectF(x + (w - mw) * 0.5f, y + (h - mh) * 0.5f,
                                         x + (w + mw) * 0.5f, y + (h + mh) * 0.5f);
         draw_rounded_box(rt, modal, 14.0f, rgba(0xFAF4E8));
         add_hit(collect_hits, modal, "mm_q_eat", []() {});
 
         // Top Obsidian Header Strip inside Trivia Modal (rounded top corners matching modal!)
-        D2D1_RECT_F mhdr = D2D1::RectF(modal.left + 1.0f, modal.top + 1.0f, modal.right - 1.0f, modal.top + 56.0f);
+        RectF mhdr = RectF(modal.left + 1.0f, modal.top + 1.0f, modal.right - 1.0f, modal.top + 56.0f);
         draw_rounded_box(rt, mhdr, 13.0f, rgba(0x141B27));
-        rt->FillRectangle(D2D1::RectF(mhdr.left, mhdr.bottom - 14.0f, mhdr.right, mhdr.bottom), brush(rt, rgba(0x141B27)));
-        rt->DrawLine(D2D1::Point2F(modal.left + 1.0f, mhdr.bottom), D2D1::Point2F(modal.right - 1.0f, mhdr.bottom), brush(rt, theme_.accent_gold), 1.5f);
-        rt->DrawRoundedRectangle(D2D1::RoundedRect(modal, 14.0f, 14.0f), brush(rt, theme_.accent_gold), 2.2f);
+        rt->fill_rect(RectF(mhdr.left, mhdr.bottom - 14.0f, mhdr.right, mhdr.bottom), rgba(0x141B27));
+        rt->draw_line(PointF(modal.left + 1.0f, mhdr.bottom), PointF(modal.right - 1.0f, mhdr.bottom), theme_.accent_gold, 1.5f);
+        rt->draw_rounded_rect(modal, 14.0f, 14.0f, theme_.accent_gold, 2.2f);
 
         std::wstring qcat = utf8_to_wide(MindMazeEngine::category_name(mm_active_q_->cat_idx));
         std::wstring qdiff = utf8_to_wide(MindMazeEngine::difficulty_name(mm_active_q_->difficulty));
         draw_text(rt, mm_q_target_tower_ ? (L"\u2605 TOWER GUARDIAN RIDDLE  \u00B7  " + qcat) : (L"CASTLE DOOR RIDDLE  \u00B7  " + qcat),
-                  fmt_ui_bold_.Get(), D2D1::RectF(mhdr.left + 18, mhdr.top + 8, mhdr.right - 170, mhdr.top + 30), theme_.accent_gold);
-        draw_text(rt, qdiff, fmt_ui_small_.Get(), D2D1::RectF(mhdr.left + 18, mhdr.top + 30, mhdr.right - 170, mhdr.bottom - 4), rgba(0x9BAAC0));
+                  fmt_ui_bold_.get(), RectF(mhdr.left + 18, mhdr.top + 8, mhdr.right - 170, mhdr.top + 30), theme_.accent_gold);
+        draw_text(rt, qdiff, fmt_ui_small_.get(), RectF(mhdr.left + 18, mhdr.top + 30, mhdr.right - 170, mhdr.bottom - 4), rgba(0x9BAAC0));
 
         // Live Points Countdown Badge (COUNTDN inspired!)
-        D2D1_RECT_F pts_box = D2D1::RectF(mhdr.right - 156, mhdr.top + 10, mhdr.right - 14, mhdr.bottom - 10);
+        RectF pts_box = RectF(mhdr.right - 156, mhdr.top + 10, mhdr.right - 14, mhdr.bottom - 10);
         draw_rounded_box(rt, pts_box, 18.0f, rgba(0x1E293B), theme_.accent_gold, 1.4f);
         wchar_t pbuf[48];
         std::swprintf(pbuf, 48, L"%d Points", mm_q_solved_ ? mm_q_awarded_pts_ : mm_q_points_avail_);
-        draw_text(rt, pbuf, fmt_center_.Get(), pts_box, theme_.accent_gold);
+        draw_text(rt, pbuf, fmt_center_.get(), pts_box, theme_.accent_gold);
 
         // Question Prompt
         float qx = modal.left + 26.0f;
         float qw = mw - 52.0f;
         float qy = mhdr.bottom + 20.0f;
         std::wstring qtxt = EncartaDatabase::cp1252_to_wide(mm_active_q_->question);
-        ComPtr<IDWriteTextLayout> qlay;
+        TextLayoutPtr qlay = host_->text().create_layout(qtxt, *fmt_h2_, qw, 160.0f);
         float qh = 72.0f;
-        if (SUCCEEDED(dwrite_factory_->CreateTextLayout(qtxt.c_str(), static_cast<UINT32>(qtxt.size()),
-                                                        fmt_h2_.Get(), qw, 160.0f, qlay.GetAddressOf()))) {
-            qlay->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_PROPORTIONAL, 1.32f, 1.05f);
-            DWRITE_TEXT_METRICS qm{};
-            qlay->GetMetrics(&qm);
-            rt->DrawTextLayout(D2D1::Point2F(qx, qy), qlay.Get(), brush(rt, rgba(0x18202B)));
+        if (qlay) {
+            qlay->set_line_spacing(1.32f, 1.05f);
+            gfx::TextMetrics qm = qlay->metrics();
+            rt->draw_layout(PointF(qx, qy), qlay.get(), rgba(0x18202B));
             qh = std::max(54.0f, qm.height + 16.0f);
         }
         qy += qh + 6.0f;
@@ -4608,22 +4389,22 @@ void EncartaApp::render_mindmaze_view(ID2D1RenderTarget* rt, float x, float y, f
             bool show_right = (mm_q_solved_ || mm_q_failed_out_) && is_correct;
             std::string cid = "mm_ans_" + std::to_string(i);
 
-            D2D1_RECT_F ar = D2D1::RectF(qx, qy, qx + qw, qy + 44.0f);
-            D2D1_COLOR_F bg = show_right ? rgba(0x0F766E)
+            RectF ar = RectF(qx, qy, qx + qw, qy + 44.0f);
+            Color bg = show_right ? rgba(0x0F766E)
                             : (elim ? rgba(0xE8D8D8)
                             : (is_hovered(cid) && !mm_q_solved_ && !mm_q_failed_out_ ? rgba(0xEFE4CC) : rgba(0xFFFFFF)));
-            D2D1_COLOR_F brd = show_right ? rgba(0x0D9488)
+            Color brd = show_right ? rgba(0x0D9488)
                              : (elim ? rgba(0xDC2626, 0.5f)
                              : (is_hovered(cid) ? theme_.accent_teal : rgba(0xD3C8B2)));
             draw_rounded_box(rt, ar, 8.0f, bg, brd, (show_right || is_hovered(cid)) ? 1.8f : 1.0f);
 
-            D2D1_RECT_F lbadge = D2D1::RectF(ar.left + 10, ar.top + 9, ar.left + 36, ar.bottom - 9);
+            RectF lbadge = RectF(ar.left + 10, ar.top + 9, ar.left + 36, ar.bottom - 9);
             draw_rounded_box(rt, lbadge, 6.0f, show_right ? rgba(0xFFFFFF, 0.25f) : (elim ? rgba(0xDC2626, 0.2f) : rgba(0x182230)));
-            draw_text(rt, letters[i], fmt_center_.Get(), lbadge, show_right ? rgba(0xFFFFFF) : (elim ? rgba(0x991B1B) : theme_.accent_gold));
+            draw_text(rt, letters[i], fmt_center_.get(), lbadge, show_right ? rgba(0xFFFFFF) : (elim ? rgba(0x991B1B) : theme_.accent_gold));
 
             std::wstring atxt = EncartaDatabase::cp1252_to_wide(mm_active_q_->choices[raw_idx].text);
-            draw_text(rt, atxt, show_right ? fmt_ui_bold_.Get() : fmt_ui_.Get(),
-                      D2D1::RectF(lbadge.right + 12, ar.top, ar.right - 14, ar.bottom),
+            draw_text(rt, atxt, show_right ? fmt_ui_bold_.get() : fmt_ui_.get(),
+                      RectF(lbadge.right + 12, ar.top, ar.right - 14, ar.bottom),
                       show_right ? rgba(0xFFFFFF) : (elim ? rgba(0x991B1B) : rgba(0x1E2530)));
 
             if (!elim && !mm_q_solved_ && !mm_q_failed_out_) {
@@ -4634,49 +4415,49 @@ void EncartaApp::render_mindmaze_view(ID2D1RenderTarget* rt, float x, float y, f
 
         // Feedback Banner
         if (!mm_q_feedback_.empty()) {
-            D2D1_RECT_F fbar = D2D1::RectF(qx, qy + 2.0f, qx + qw, qy + 34.0f);
+            RectF fbar = RectF(qx, qy + 2.0f, qx + qw, qy + 34.0f);
             draw_rounded_box(rt, fbar, 6.0f,
                              mm_q_solved_ ? rgba(0xD1FAE5) : rgba(0xFEE2E2),
                              mm_q_solved_ ? rgba(0x0F766E) : rgba(0xDC2626), 1.0f);
-            draw_text(rt, utf8_to_wide(mm_q_feedback_), fmt_ui_bold_.Get(),
-                      D2D1::RectF(fbar.left + 12, fbar.top, fbar.right - 12, fbar.bottom),
+            draw_text(rt, utf8_to_wide(mm_q_feedback_), fmt_ui_bold_.get(),
+                      RectF(fbar.left + 12, fbar.top, fbar.right - 12, fbar.bottom),
                       mm_q_solved_ ? rgba(0x065F46) : rgba(0x991B1B));
         }
 
         // Modal Footer Action Buttons (Look Up Clue in Encarta + Continue / Step Back)
         float fy = modal.bottom - 52.0f;
-        D2D1_RECT_F clue_btn = D2D1::RectF(qx, fy, qx + 236.0f, fy + 36.0f);
+        RectF clue_btn = RectF(qx, fy, qx + 236.0f, fy + 36.0f);
         draw_rounded_box(rt, clue_btn, 7.0f, is_hovered("mm_q_clue") ? theme_.accent_teal_hover : theme_.accent_teal);
-        draw_text(rt, L"\U0001F4D6  Look Up Clue in Encarta", fmt_center_.Get(), clue_btn, rgba(0xFFFFFF));
+        draw_text(rt, L"\U0001F4D6  Look Up Clue in Encarta", fmt_center_.get(), clue_btn, rgba(0xFFFFFF));
         add_hit(collect_hits, clue_btn, "mm_q_clue", [this]() { mm_lookup_clue(); });
 
         if (mm_q_solved_ || mm_q_failed_out_) {
-            D2D1_RECT_F cont = D2D1::RectF(modal.right - 236.0f, fy, modal.right - 26.0f, fy + 36.0f);
+            RectF cont = RectF(modal.right - 236.0f, fy, modal.right - 26.0f, fy + 36.0f);
             draw_rounded_box(rt, cont, 7.0f, is_hovered("mm_q_cont") ? rgba(0xECC06A) : theme_.accent_gold);
             draw_text(rt, mm_q_solved_ ? (mm_q_target_tower_ ? L"Ascend Tower Stairs  \u2192" : L"Enter Chamber  \u2192")
                                        : L"Return to Atrium  \u2192",
-                      fmt_center_.Get(), cont, rgba(0x11151C));
+                      fmt_center_.get(), cont, rgba(0x11151C));
             add_hit(collect_hits, cont, "mm_q_cont", [this]() { mm_finish_question_and_move(); });
         } else {
-            D2D1_RECT_F cancel = D2D1::RectF(modal.right - 142.0f, fy, modal.right - 26.0f, fy + 36.0f);
+            RectF cancel = RectF(modal.right - 142.0f, fy, modal.right - 26.0f, fy + 36.0f);
             draw_rounded_box(rt, cancel, 7.0f, rgba(0xE2D8C4), rgba(0xB8AD97), 1.0f);
-            draw_text(rt, L"Step Back", fmt_center_.Get(), cancel, rgba(0x2D3748));
+            draw_text(rt, L"Step Back", fmt_center_.get(), cancel, rgba(0x2D3748));
             add_hit(collect_hits, cancel, "mm_q_cancel", [this]() {
                 play_ui_click();
                 mm_active_q_ = nullptr;
                 mm_phase_ = MindMazePhase::Exploring;
-                InvalidateRect(hwnd_, nullptr, FALSE);
+                invalidate();
             });
         }
     }
 }
 
-void EncartaApp::render_anatomy_view(ID2D1RenderTarget* rt, float x, float y, float w, float h, bool collect_hits) {
-    rt->FillRectangle(D2D1::RectF(x, y, x + w, y + h), brush(rt, theme_.page_bg));
+void EncartaApp::render_anatomy_view(Canvas* rt, float x, float y, float w, float h, bool collect_hits) {
+    rt->fill_rect(RectF(x, y, x + w, y + h), theme_.page_bg);
     const auto& systems = db_.anatomy_systems();
     if (systems.empty()) {
-        draw_text(rt, L"ANATOMY.M12 interactive anatomy plates were not found on this disc.", fmt_h2_.Get(),
-                  D2D1::RectF(x + 32, y + 32, x + w - 32, y + 80), theme_.text_secondary);
+        draw_text(rt, L"ANATOMY.M12 interactive anatomy plates were not found on this disc.", fmt_h2_.get(),
+                  RectF(x + 32, y + 32, x + w - 32, y + 80), theme_.text_secondary);
         return;
     }
 
@@ -4688,13 +4469,13 @@ void EncartaApp::render_anatomy_view(ID2D1RenderTarget* rt, float x, float y, fl
 
     float pad = 22.0f;
     float hdr_h = 62.0f;
-    draw_text(rt, L"Interactive Human Anatomy Explorer", fmt_title_.Get(),
-              D2D1::RectF(x + pad, y + 12, x + w - 260, y + 54), theme_.text_heading);
+    draw_text(rt, L"Interactive Human Anatomy Explorer", fmt_title_.get(),
+              RectF(x + pad, y + 12, x + w - 260, y + 54), theme_.text_heading);
 
     if (sys.article_topic_id != 0xFFFFFFFFu) {
-        D2D1_RECT_F abtn = D2D1::RectF(x + w - pad - 210, y + 18, x + w - pad, y + 50);
+        RectF abtn = RectF(x + w - pad - 210, y + 18, x + w - pad, y + 50);
         draw_rounded_box(rt, abtn, 7.0f, is_hovered("anat_open_sys_art") ? theme_.accent_teal_hover : theme_.accent_teal);
-        draw_text(rt, L"Read " + EncartaDatabase::cp1252_to_wide(sys.article_title) + L" \u2192", fmt_center_.Get(), abtn, rgba(0xFFFFFF));
+        draw_text(rt, L"Read " + EncartaDatabase::cp1252_to_wide(sys.article_title) + L" \u2192", fmt_center_.get(), abtn, rgba(0xFFFFFF));
         add_hit(collect_hits, abtn, "anat_open_sys_art", [this, tid = sys.article_topic_id]() {
             play_ui_click();
             navigate_to_article(tid, true);
@@ -4709,19 +4490,19 @@ void EncartaApp::render_anatomy_view(ID2D1RenderTarget* rt, float x, float y, fl
     float ly = body_y;
     for (size_t i = 0; i < systems.size(); ++i) {
         bool sel = (i == anatomy_sys_idx_);
-        D2D1_RECT_F sr = D2D1::RectF(x + pad, ly, x + pad + left_w, ly + 48.0f);
+        RectF sr = RectF(x + pad, ly, x + pad + left_w, ly + 48.0f);
         std::string sid = "anat_sys_" + std::to_string(i);
-        D2D1_COLOR_F fill = sel ? D2D1::ColorF(theme_.accent_teal.r, theme_.accent_teal.g, theme_.accent_teal.b, 0.16f) : theme_.card_bg;
-        D2D1_COLOR_F brd  = (sel || is_hovered(sid)) ? theme_.accent_teal : theme_.card_border;
+        Color fill = sel ? Color(theme_.accent_teal.r, theme_.accent_teal.g, theme_.accent_teal.b, 0.16f) : theme_.card_bg;
+        Color brd  = (sel || is_hovered(sid)) ? theme_.accent_teal : theme_.card_border;
         draw_rounded_box(rt, sr, 8.0f, fill, brd, sel ? 1.8f : 1.0f);
         if (sel) {
-            draw_rounded_box(rt, D2D1::RectF(sr.left + 6, sr.top + 10, sr.left + 10, sr.bottom - 10), 2.0f, theme_.accent_teal);
+            draw_rounded_box(rt, RectF(sr.left + 6, sr.top + 10, sr.left + 10, sr.bottom - 10), 2.0f, theme_.accent_teal);
         }
-        draw_text(rt, EncartaDatabase::cp1252_to_wide(systems[i].name), fmt_ui_bold_.Get(),
-                  D2D1::RectF(sr.left + 18, sr.top + 6, sr.right - 10, sr.top + 26), theme_.text_primary);
+        draw_text(rt, EncartaDatabase::cp1252_to_wide(systems[i].name), fmt_ui_bold_.get(),
+                  RectF(sr.left + 18, sr.top + 6, sr.right - 10, sr.top + 26), theme_.text_primary);
         wchar_t sub[48];
         std::swprintf(sub, 48, L"%zu interactive close-up%s", systems[i].plates.size(), systems[i].plates.size() == 1 ? L"" : L"s");
-        draw_text(rt, sub, fmt_ui_small_.Get(), D2D1::RectF(sr.left + 18, sr.top + 26, sr.right - 10, sr.bottom - 4), theme_.text_secondary);
+        draw_text(rt, sub, fmt_ui_small_.get(), RectF(sr.left + 18, sr.top + 26, sr.right - 10, sr.bottom - 4), theme_.text_secondary);
         add_hit(collect_hits, sr, sid, [this, i]() {
             play_ui_click();
             select_anatomy_system(i);
@@ -4732,19 +4513,19 @@ void EncartaApp::render_anatomy_view(ID2D1RenderTarget* rt, float x, float y, fl
     // 2. Right Inspector Column (Close-up .DIB Plate + Caption + Plate List)
     float right_w = std::min(356.0f, std::max(260.0f, w * 0.30f));
     float rx = x + w - pad - right_w;
-    D2D1_RECT_F right_card = D2D1::RectF(rx, body_y, rx + right_w, body_y + body_h);
+    RectF right_card = RectF(rx, body_y, rx + right_w, body_y + body_h);
     draw_rounded_box(rt, right_card, 12.0f, theme_.card_bg, theme_.card_border, 1.0f);
 
     // 3. Center Interactive .SHG Stage
     float stage_x = x + pad + left_w + 16.0f;
     float stage_w = std::max(220.0f, rx - stage_x - 16.0f);
-    D2D1_RECT_F stage = D2D1::RectF(stage_x, body_y, stage_x + stage_w, body_y + body_h);
+    RectF stage = RectF(stage_x, body_y, stage_x + stage_w, body_y + body_h);
     draw_rounded_box(rt, stage, 12.0f, rgba(0x0E131B), theme_.accent_gold, 1.2f);
 
     // Load & cache system .SHG bitmap
     int scale = remaster_2x_ ? 2 : 1;
     std::string sys_key = "anat_sys:" + std::to_string(anatomy_sys_idx_) + ":" + std::to_string(scale);
-    ComPtr<ID2D1Bitmap> sys_bmp;
+    BitmapPtr sys_bmp;
     auto git = gpu_bitmaps_.find(sys_key);
     if (git != gpu_bitmaps_.end()) {
         sys_bmp = git->second;
@@ -4763,17 +4544,17 @@ void EncartaApp::render_anatomy_view(ID2D1RenderTarget* rt, float x, float y, fl
             }
         }
         if (img.valid()) {
-            sys_bmp = create_d2d_bitmap(rt, img);
+            sys_bmp = rt->create_bitmap(img);
             if (sys_bmp) gpu_bitmaps_[sys_key] = sys_bmp;
         }
     }
 
     // Header inside center stage
     draw_text(rt, EncartaDatabase::cp1252_to_wide(sys.name) + L"  \u00B7  Click any glowing hotspot pin to inspect",
-              fmt_ui_small_.Get(), D2D1::RectF(stage.left + 16, stage.top + 10, stage.right - 16, stage.top + 30), theme_.accent_gold);
+              fmt_ui_small_.get(), RectF(stage.left + 16, stage.top + 10, stage.right - 16, stage.top + 30), theme_.accent_gold);
 
     if (sys_bmp) {
-        D2D1_SIZE_F bs = sys_bmp->GetSize();
+        SizeF bs = sys_bmp->size();
         float avail_w = (stage.right - stage.left) - 28.0f;
         float avail_h = (stage.bottom - stage.top) - 52.0f;
         float s = std::min(avail_w / std::max(1.0f, bs.width), avail_h / std::max(1.0f, bs.height));
@@ -4781,8 +4562,8 @@ void EncartaApp::render_anatomy_view(ID2D1RenderTarget* rt, float x, float y, fl
         float dh = bs.height * s;
         float ox = stage.left + ((stage.right - stage.left) - dw) * 0.5f;
         float oy = stage.top + 36.0f + (avail_h - dh) * 0.5f;
-        D2D1_RECT_F dst = D2D1::RectF(ox, oy, ox + dw, oy + dh);
-        rt->DrawBitmap(sys_bmp.Get(), dst, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        RectF dst = RectF(ox, oy, ox + dw, oy + dh);
+        rt->draw_bitmap(sys_bmp.get(), dst, 1.0f);
 
         // Render clickable glowing interactive .SHG hotspot pins!
         float sx_hs = dw / std::max(1.0f, static_cast<float>(sys.image_w));
@@ -4797,23 +4578,23 @@ void EncartaApp::render_anatomy_view(ID2D1RenderTarget* rt, float x, float y, fl
             float rad = (active || hov) ? 14.0f : 11.5f;
 
             // Outer glow ring
-            D2D1_ELLIPSE halo = D2D1::Ellipse(D2D1::Point2F(hx, hy), rad + 4.0f, rad + 4.0f);
-            rt->FillEllipse(halo, brush(rt, active ? rgba(0xDFAD52, 0.34f) : rgba(0x0F766E, 0.32f)));
+            Ellipse halo = Ellipse(PointF(hx, hy), rad + 4.0f, rad + 4.0f);
+            rt->fill_ellipse(halo, active ? rgba(0xDFAD52, 0.34f) : rgba(0x0F766E, 0.32f));
             // Pin circle
-            D2D1_ELLIPSE pin = D2D1::Ellipse(D2D1::Point2F(hx, hy), rad, rad);
-            rt->FillEllipse(pin, brush(rt, active ? theme_.accent_gold : (hov ? theme_.accent_teal_hover : theme_.accent_teal)));
-            rt->DrawEllipse(pin, brush(rt, rgba(0xFFFFFF, 0.92f)), 1.6f);
+            Ellipse pin = Ellipse(PointF(hx, hy), rad, rad);
+            rt->fill_ellipse(pin, active ? theme_.accent_gold : (hov ? theme_.accent_teal_hover : theme_.accent_teal));
+            rt->draw_ellipse(pin, rgba(0xFFFFFF, 0.92f), 1.6f);
 
             wchar_t num[8];
             std::swprintf(num, 8, L"%zu", i + 1);
-            draw_text(rt, num, fmt_center_.Get(), D2D1::RectF(hx - rad, hy - rad, hx + rad, hy + rad),
+            draw_text(rt, num, fmt_center_.get(), RectF(hx - rad, hy - rad, hx + rad, hy + rad),
                       active ? rgba(0x11151C) : rgba(0xFFFFFF));
 
-            D2D1_RECT_F hit_r = D2D1::RectF(hx - 18.0f, hy - 18.0f, hx + 18.0f, hy + 18.0f);
+            RectF hit_r = RectF(hx - 18.0f, hy - 18.0f, hx + 18.0f, hy + 18.0f);
             add_hit(collect_hits, hit_r, hid, [this, i]() {
                 play_ui_click();
                 anatomy_plate_idx_ = static_cast<int>(i);
-                InvalidateRect(hwnd_, nullptr, FALSE);
+                invalidate();
             });
 
             if (hov) {
@@ -4821,15 +4602,15 @@ void EncartaApp::render_anatomy_view(ID2D1RenderTarget* rt, float x, float y, fl
                 float tw = std::min(220.0f, std::max(96.0f, static_cast<float>(tip.size()) * 7.2f + 22.0f));
                 float tx = std::clamp(hx + 16.0f, stage.left + 8.0f, stage.right - tw - 8.0f);
                 float ty = std::clamp(hy - 14.0f, stage.top + 34.0f, stage.bottom - 34.0f);
-                D2D1_RECT_F tr = D2D1::RectF(tx, ty, tx + tw, ty + 28.0f);
+                RectF tr = RectF(tx, ty, tx + tw, ty + 28.0f);
                 draw_rounded_box(rt, tr, 6.0f, rgba(0x131822, 0.94f), theme_.accent_gold, 1.0f);
-                draw_text(rt, tip, fmt_center_.Get(), tr, rgba(0xFAF7F0));
+                draw_text(rt, tip, fmt_center_.get(), tr, rgba(0xFAF7F0));
             }
         }
     }
 
     // 4. Populate Right Detail Plate Inspector
-    rt->PushAxisAlignedClip(right_card, D2D1_ANTIALIAS_MODE_ALIASED);
+    rt->push_clip(right_card, AntialiasMode::Aliased);
     float iy = right_card.top + 14.0f - anatomy_plate_scroll_;
     float ipad = 14.0f;
     float iw = right_w - ipad * 2.0f;
@@ -4838,20 +4619,20 @@ void EncartaApp::render_anatomy_view(ID2D1RenderTarget* rt, float x, float y, fl
         const auto& pl = sys.plates[anatomy_plate_idx_];
         wchar_t phdr[64];
         std::swprintf(phdr, 64, L"CLOSE-UP PLATE %d OF %zu", anatomy_plate_idx_ + 1, sys.plates.size());
-        draw_text(rt, phdr, fmt_ui_small_.Get(), D2D1::RectF(rx + ipad, iy, rx + ipad + iw, iy + 18), theme_.accent_teal);
+        draw_text(rt, phdr, fmt_ui_small_.get(), RectF(rx + ipad, iy, rx + ipad + iw, iy + 18), theme_.accent_teal);
         iy += 20.0f;
 
-        draw_text(rt, EncartaDatabase::cp1252_to_wide(pl.title), fmt_h2_.Get(),
-                  D2D1::RectF(rx + ipad, iy, rx + ipad + iw, iy + 30), theme_.text_heading);
+        draw_text(rt, EncartaDatabase::cp1252_to_wide(pl.title), fmt_h2_.get(),
+                  RectF(rx + ipad, iy, rx + ipad + iw, iy + 30), theme_.text_heading);
         iy += 34.0f;
 
         // Load & display close-up .DIB plate
-        D2D1_RECT_F pbox = D2D1::RectF(rx + ipad, iy, rx + ipad + iw, iy + 224.0f);
+        RectF pbox = RectF(rx + ipad, iy, rx + ipad + iw, iy + 224.0f);
         draw_rounded_box(rt, pbox, 8.0f, rgba(0x0E131B), theme_.accent_gold, 1.0f);
 
         if (!pl.dib_stream.empty()) {
             std::string pkey = "anat_plate:" + pl.dib_stream + ":" + std::to_string(scale);
-            ComPtr<ID2D1Bitmap> pbmp;
+            BitmapPtr pbmp;
             auto pgit = gpu_bitmaps_.find(pkey);
             if (pgit != gpu_bitmaps_.end()) {
                 pbmp = pgit->second;
@@ -4869,40 +4650,40 @@ void EncartaApp::render_anatomy_view(ID2D1RenderTarget* rt, float x, float y, fl
                     }
                 }
                 if (pimg.valid()) {
-                    pbmp = create_d2d_bitmap(rt, pimg);
+                    pbmp = rt->create_bitmap(pimg);
                     if (pbmp) gpu_bitmaps_[pkey] = pbmp;
                 }
             }
             if (pbmp) {
-                D2D1_SIZE_F bs = pbmp->GetSize();
+                SizeF bs = pbmp->size();
                 float bw = (pbox.right - pbox.left) - 12.0f;
                 float bh = (pbox.bottom - pbox.top) - 12.0f;
                 float s = std::min(bw / std::max(1.0f, bs.width), bh / std::max(1.0f, bs.height));
                 float dw = bs.width * s, dh = bs.height * s;
-                D2D1_RECT_F pdst = D2D1::RectF(
+                RectF pdst = RectF(
                     pbox.left + ((pbox.right - pbox.left) - dw) * 0.5f,
                     pbox.top + ((pbox.bottom - pbox.top) - dh) * 0.5f,
                     pbox.left + ((pbox.right - pbox.left) + dw) * 0.5f,
                     pbox.top + ((pbox.bottom - pbox.top) + dh) * 0.5f);
-                rt->DrawBitmap(pbmp.Get(), pdst, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                rt->draw_bitmap(pbmp.get(), pdst, 1.0f);
             }
         }
         iy += 236.0f;
 
         if (!pl.caption.empty()) {
-            draw_text(rt, EncartaDatabase::cp1252_to_wide(pl.caption), fmt_caption_.Get(),
-                      D2D1::RectF(rx + ipad, iy, rx + ipad + iw, iy + 96.0f), theme_.text_primary);
+            draw_text(rt, EncartaDatabase::cp1252_to_wide(pl.caption), fmt_caption_.get(),
+                      RectF(rx + ipad, iy, rx + ipad + iw, iy + 96.0f), theme_.text_primary);
             iy += 102.0f;
         }
         if (!pl.credit.empty()) {
-            draw_text(rt, L"Credit: " + EncartaDatabase::cp1252_to_wide(pl.credit), fmt_ui_small_.Get(),
-                      D2D1::RectF(rx + ipad, iy, rx + ipad + iw, iy + 22.0f), theme_.text_secondary);
+            draw_text(rt, L"Credit: " + EncartaDatabase::cp1252_to_wide(pl.credit), fmt_ui_small_.get(),
+                      RectF(rx + ipad, iy, rx + ipad + iw, iy + 22.0f), theme_.text_secondary);
             iy += 26.0f;
         }
         if (pl.article_topic_id != 0xFFFFFFFFu) {
-            D2D1_RECT_F jbtn = D2D1::RectF(rx + ipad, iy, rx + ipad + 168.0f, iy + 30.0f);
+            RectF jbtn = RectF(rx + ipad, iy, rx + ipad + 168.0f, iy + 30.0f);
             draw_rounded_box(rt, jbtn, 6.0f, is_hovered("anat_plate_art") ? theme_.accent_teal_hover : theme_.accent_teal);
-            draw_text(rt, L"Open Related Article", fmt_center_.Get(), jbtn, rgba(0xFFFFFF));
+            draw_text(rt, L"Open Related Article", fmt_center_.get(), jbtn, rgba(0xFFFFFF));
             add_hit(collect_hits, jbtn, "anat_plate_art", [this, tid = pl.article_topic_id]() {
                 play_ui_click();
                 navigate_to_article(tid, true);
@@ -4911,25 +4692,25 @@ void EncartaApp::render_anatomy_view(ID2D1RenderTarget* rt, float x, float y, fl
         }
 
         // List of all detail plates in this system
-        draw_text(rt, L"ALL PLATES IN THIS SYSTEM", fmt_ui_small_.Get(),
-                  D2D1::RectF(rx + ipad, iy, rx + ipad + iw, iy + 18), theme_.accent_gold);
+        draw_text(rt, L"ALL PLATES IN THIS SYSTEM", fmt_ui_small_.get(),
+                  RectF(rx + ipad, iy, rx + ipad + iw, iy + 18), theme_.accent_gold);
         iy += 24.0f;
         for (size_t i = 0; i < sys.plates.size(); ++i) {
-            D2D1_RECT_F pr = D2D1::RectF(rx + ipad, iy, rx + ipad + iw, iy + 30.0f);
+            RectF pr = RectF(rx + ipad, iy, rx + ipad + iw, iy + 30.0f);
             std::string pid = "anat_plist_" + std::to_string(i);
             bool sel = (static_cast<int>(i) == anatomy_plate_idx_);
             draw_rounded_box(rt, pr, 6.0f, sel ? theme_.sidebar_active : (is_hovered(pid) ? theme_.page_bg : rgba(0, 0)),
                              sel ? theme_.accent_teal : rgba(0, 0), 1.0f);
             wchar_t lbl[160];
             std::swprintf(lbl, 160, L"%zu.  %s", i + 1, EncartaDatabase::cp1252_to_wide(sys.plates[i].title).c_str());
-            draw_text(rt, lbl, sel ? fmt_ui_bold_.Get() : fmt_ui_.Get(),
-                      D2D1::RectF(pr.left + 8, pr.top, pr.right - 8, pr.bottom),
+            draw_text(rt, lbl, sel ? fmt_ui_bold_.get() : fmt_ui_.get(),
+                      RectF(pr.left + 8, pr.top, pr.right - 8, pr.bottom),
                       sel ? rgba(0xFFFFFF) : theme_.text_primary);
             if (pr.bottom > right_card.top && pr.top < right_card.bottom) {
                 add_hit(collect_hits, pr, pid, [this, i]() {
                     play_ui_click();
                     anatomy_plate_idx_ = static_cast<int>(i);
-                    InvalidateRect(hwnd_, nullptr, FALSE);
+                    invalidate();
                 });
             }
             iy += 34.0f;
@@ -4938,15 +4719,15 @@ void EncartaApp::render_anatomy_view(ID2D1RenderTarget* rt, float x, float y, fl
 
     float max_pscroll = std::max(0.0f, (iy + anatomy_plate_scroll_) - right_card.bottom + 16.0f);
     anatomy_plate_scroll_ = std::clamp(anatomy_plate_scroll_, 0.0f, max_pscroll);
-    rt->PopAxisAlignedClip();
+    rt->pop_clip();
 }
 
-void EncartaApp::render_highlights_view(ID2D1RenderTarget* rt, float x, float y, float w, float h, bool collect_hits) {
-    rt->FillRectangle(D2D1::RectF(x, y, x + w, y + h), brush(rt, theme_.page_bg));
+void EncartaApp::render_highlights_view(Canvas* rt, float x, float y, float w, float h, bool collect_hits) {
+    rt->fill_rect(RectF(x, y, x + w, y + h), theme_.page_bg);
     const auto& all_slides = db_.highlight_slides();
     if (all_slides.empty()) {
-        draw_text(rt, L"HILITE.M12 slides were not found on this disc.", fmt_h2_.Get(),
-                  D2D1::RectF(x + 32, y + 32, x + w - 32, y + 80), theme_.text_secondary);
+        draw_text(rt, L"HILITE.M12 slides were not found on this disc.", fmt_h2_.get(),
+                  RectF(x + 32, y + 32, x + w - 32, y + 80), theme_.text_secondary);
         return;
     }
     if (hilite_indices_.empty()) refresh_highlights();
@@ -4954,18 +4735,18 @@ void EncartaApp::render_highlights_view(ID2D1RenderTarget* rt, float x, float y,
 
     float pad = 24.0f;
     float hy = y + 14.0f;
-    draw_text(rt, L"Encarta '95 Highlights & Guided Tour", fmt_title_.Get(),
-              D2D1::RectF(x + pad, hy, x + w - 420, hy + 44), theme_.text_heading);
+    draw_text(rt, L"Encarta '95 Highlights & Guided Tour", fmt_title_.get(),
+              RectF(x + pad, hy, x + w - 420, hy + 44), theme_.text_heading);
 
     // Authentic 1995 Encarta Theme Music & Voiceover Intros!
     float ax = x + w - pad;
     auto add_audio_btn = [&](const std::string& id, const wchar_t* lbl, float bw, bool gold, const char* wav, const char* title) {
-        D2D1_RECT_F r = D2D1::RectF(ax - bw, hy + 6, ax, hy + 38);
+        RectF r = RectF(ax - bw, hy + 6, ax, hy + 38);
         draw_rounded_box(rt, r, 7.0f,
                          gold ? (is_hovered(id) ? rgba(0xE8B960) : theme_.accent_gold)
                               : (is_hovered(id) ? theme_.accent_teal : theme_.card_bg),
                          gold ? theme_.accent_gold : theme_.card_border, 1.0f);
-        draw_text(rt, lbl, fmt_center_.Get(), r,
+        draw_text(rt, lbl, fmt_center_.get(), r,
                   gold ? rgba(0x11151C) : (is_hovered(id) ? rgba(0xFFFFFF) : theme_.text_primary));
         add_hit(collect_hits, r, id, [this, wv = std::string(wav), tt = std::string(title)]() {
             play_hilite_audio(wv, tt);
@@ -4984,16 +4765,16 @@ void EncartaApp::render_highlights_view(ID2D1RenderTarget* rt, float x, float y,
     float py = hy + 50.0f;
     for (int i = 0; i < 5; ++i) {
         float pw = (i == 2) ? 124.0f : (i == 3 ? 116.0f : 92.0f);
-        D2D1_RECT_F pr = D2D1::RectF(px, py, px + pw, py + 28.0f);
+        RectF pr = RectF(px, py, px + pw, py + 28.0f);
         bool on = (hilite_cat_filter_ == cats[i]);
         draw_rounded_box(rt, pr, 14.0f, on ? theme_.accent_teal : theme_.card_bg, theme_.card_border, 1.0f);
-        draw_text(rt, clbls[i], fmt_center_.Get(), pr, on ? rgba(0xFFFFFF) : theme_.text_primary);
+        draw_text(rt, clbls[i], fmt_center_.get(), pr, on ? rgba(0xFFFFFF) : theme_.text_primary);
         add_hit(collect_hits, pr, "hil_cat_" + std::to_string(i), [this, c = std::string(cats[i])]() {
             play_ui_click();
             hilite_cat_filter_ = c;
             hilite_selected_pos_ = 0;
             refresh_highlights();
-            InvalidateRect(hwnd_, nullptr, FALSE);
+            invalidate();
         });
         px += pw + 8.0f;
     }
@@ -5005,11 +4786,11 @@ void EncartaApp::render_highlights_view(ID2D1RenderTarget* rt, float x, float y,
     float stage_h = std::max(220.0f, stage_bot - stage_top);
 
     // Main Museum Slide Showcase Card
-    D2D1_RECT_F card = D2D1::RectF(x + pad, stage_top, x + w - pad, stage_top + stage_h);
+    RectF card = RectF(x + pad, stage_top, x + w - pad, stage_top + stage_h);
     draw_rounded_box(rt, card, 14.0f, rgba(0x111620), theme_.accent_gold, 1.3f);
 
     // Helper to load/cache any HILITE.M12 DIB (upscaled 2x when remaster_2x_ is enabled!)
-    auto get_hilite_bmp = [&](const std::string& stream, bool upscale) -> ComPtr<ID2D1Bitmap> {
+    auto get_hilite_bmp = [&](const std::string& stream, bool upscale) -> BitmapPtr {
         std::string key = "hil:" + stream + (upscale ? ":2x" : ":1x");
         auto git = gpu_bitmaps_.find(key);
         if (git != gpu_bitmaps_.end()) return git->second;
@@ -5029,7 +4810,7 @@ void EncartaApp::render_highlights_view(ID2D1RenderTarget* rt, float x, float y,
             }
         }
         if (img.valid()) {
-            auto b = create_d2d_bitmap(rt, img);
+            auto b = rt->create_bitmap(img);
             if (b) gpu_bitmaps_[key] = b;
             return b;
         }
@@ -5037,59 +4818,59 @@ void EncartaApp::render_highlights_view(ID2D1RenderTarget* rt, float x, float y,
     };
 
     float footer_h = 74.0f;
-    D2D1_RECT_F img_area = D2D1::RectF(card.left + 68.0f, card.top + 16.0f, card.right - 68.0f, card.bottom - footer_h);
+    RectF img_area = RectF(card.left + 68.0f, card.top + 16.0f, card.right - 68.0f, card.bottom - footer_h);
     if (auto sbmp = get_hilite_bmp(slide.stream_name, remaster_2x_)) {
-        D2D1_SIZE_F bs = sbmp->GetSize();
+        SizeF bs = sbmp->size();
         float bw = img_area.right - img_area.left;
         float bh = img_area.bottom - img_area.top;
         float s = std::min(bw / std::max(1.0f, bs.width), bh / std::max(1.0f, bs.height));
         float dw = bs.width * s, dh = bs.height * s;
-        D2D1_RECT_F dst = D2D1::RectF(
+        RectF dst = RectF(
             img_area.left + (bw - dw) * 0.5f, img_area.top + (bh - dh) * 0.5f,
             img_area.left + (bw + dw) * 0.5f, img_area.top + (bh + dh) * 0.5f);
-        rt->DrawBitmap(sbmp.Get(), dst, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
-        rt->DrawRectangle(dst, brush(rt, rgba(0xDFAD52, 0.45f)), 1.0f);
+        rt->draw_bitmap(sbmp.get(), dst, 1.0f);
+        rt->draw_rect(dst, rgba(0xDFAD52, 0.45f), 1.0f);
     }
 
     // Prev / Next Slide Buttons
     float mid_y = (img_area.top + img_area.bottom) * 0.5f;
-    D2D1_RECT_F prev_r = D2D1::RectF(card.left + 14.0f, mid_y - 24.0f, card.left + 54.0f, mid_y + 24.0f);
+    RectF prev_r = RectF(card.left + 14.0f, mid_y - 24.0f, card.left + 54.0f, mid_y + 24.0f);
     draw_rounded_box(rt, prev_r, 8.0f, is_hovered("hil_prev") ? theme_.accent_teal : rgba(0x1E2633), theme_.border, 1.0f);
-    draw_text(rt, L"\u25C0", fmt_center_.Get(), prev_r, rgba(0xFFFFFF));
+    draw_text(rt, L"\u25C0", fmt_center_.get(), prev_r, rgba(0xFFFFFF));
     add_hit(collect_hits, prev_r, "hil_prev", [this]() {
         play_ui_click();
         if (!hilite_indices_.empty()) {
             hilite_selected_pos_ = (hilite_selected_pos_ == 0) ? (hilite_indices_.size() - 1) : (hilite_selected_pos_ - 1);
-            InvalidateRect(hwnd_, nullptr, FALSE);
+            invalidate();
         }
     });
 
-    D2D1_RECT_F next_r = D2D1::RectF(card.right - 54.0f, mid_y - 24.0f, card.right - 14.0f, mid_y + 24.0f);
+    RectF next_r = RectF(card.right - 54.0f, mid_y - 24.0f, card.right - 14.0f, mid_y + 24.0f);
     draw_rounded_box(rt, next_r, 8.0f, is_hovered("hil_next") ? theme_.accent_teal : rgba(0x1E2633), theme_.border, 1.0f);
-    draw_text(rt, L"\u25B6", fmt_center_.Get(), next_r, rgba(0xFFFFFF));
+    draw_text(rt, L"\u25B6", fmt_center_.get(), next_r, rgba(0xFFFFFF));
     add_hit(collect_hits, next_r, "hil_next", [this]() {
         play_ui_click();
         if (!hilite_indices_.empty()) {
             hilite_selected_pos_ = (hilite_selected_pos_ + 1) % hilite_indices_.size();
-            InvalidateRect(hwnd_, nullptr, FALSE);
+            invalidate();
         }
     });
 
     // Slide Info Footer
     float fy = card.bottom - footer_h + 8.0f;
-    rt->DrawLine(D2D1::Point2F(card.left + 18, fy - 4), D2D1::Point2F(card.right - 18, fy - 4), brush(rt, theme_.border), 1.0f);
+    rt->draw_line(PointF(card.left + 18, fy - 4), PointF(card.right - 18, fy - 4), theme_.border, 1.0f);
     wchar_t ctr[64];
     std::swprintf(ctr, 64, L"%s  \u00B7  Slide %zu of %zu  (%s)",
                   utf8_to_wide(slide.category).c_str(), hilite_selected_pos_ + 1, hilite_indices_.size(),
                   utf8_to_wide(slide.stream_name).c_str());
-    draw_text(rt, ctr, fmt_ui_small_.Get(), D2D1::RectF(card.left + 22, fy, card.right - 180, fy + 18), theme_.accent_teal);
-    draw_text(rt, utf8_to_wide(slide.title), fmt_h2_.Get(), D2D1::RectF(card.left + 22, fy + 18, card.right - 180, fy + 42), rgba(0xFAF7F0));
-    draw_text(rt, utf8_to_wide(slide.subtitle), fmt_caption_.Get(), D2D1::RectF(card.left + 22, fy + 42, card.right - 180, card.bottom - 6), rgba(0xB8C4D4));
+    draw_text(rt, ctr, fmt_ui_small_.get(), RectF(card.left + 22, fy, card.right - 180, fy + 18), theme_.accent_teal);
+    draw_text(rt, utf8_to_wide(slide.title), fmt_h2_.get(), RectF(card.left + 22, fy + 18, card.right - 180, fy + 42), rgba(0xFAF7F0));
+    draw_text(rt, utf8_to_wide(slide.subtitle), fmt_caption_.get(), RectF(card.left + 22, fy + 42, card.right - 180, card.bottom - 6), rgba(0xB8C4D4));
 
     if (!slide.paired_wav.empty()) {
-        D2D1_RECT_F sbtn = D2D1::RectF(card.right - 166, fy + 14, card.right - 20, fy + 48);
+        RectF sbtn = RectF(card.right - 166, fy + 14, card.right - 20, fy + 48);
         draw_rounded_box(rt, sbtn, 7.0f, theme_.accent_gold);
-        draw_text(rt, L"\u266B Play Slide Audio", fmt_center_.Get(), sbtn, rgba(0x11151C));
+        draw_text(rt, L"\u266B Play Slide Audio", fmt_center_.get(), sbtn, rgba(0x11151C));
         add_hit(collect_hits, sbtn, "hil_slide_aud", [this, wv = slide.paired_wav, tt = slide.title]() {
             play_hilite_audio(wv, tt);
         });
@@ -5103,52 +4884,52 @@ void EncartaApp::render_highlights_view(ID2D1RenderTarget* rt, float x, float y,
     float max_strip = std::max(0.0f, total_strip_w - vis_strip_w);
     hilite_strip_scroll_ = std::clamp(hilite_strip_scroll_, 0.0f, max_strip);
 
-    D2D1_RECT_F strip_clip = D2D1::RectF(x + pad, sy, x + w - pad, sy + th + 2.0f);
-    rt->PushAxisAlignedClip(strip_clip, D2D1_ANTIALIAS_MODE_ALIASED);
+    RectF strip_clip = RectF(x + pad, sy, x + w - pad, sy + th + 2.0f);
+    rt->push_clip(strip_clip, AntialiasMode::Aliased);
     for (size_t i = 0; i < hilite_indices_.size(); ++i) {
         float bx = x + pad + static_cast<float>(i) * (tw + tgap) - hilite_strip_scroll_;
         if (bx + tw < strip_clip.left) continue;
         if (bx > strip_clip.right) break;
         const auto& hs = all_slides[hilite_indices_[i]];
-        D2D1_RECT_F tr = D2D1::RectF(bx, sy, bx + tw, sy + th);
+        RectF tr = RectF(bx, sy, bx + tw, sy + th);
         bool sel = (i == hilite_selected_pos_);
         std::string tid = "hil_th_" + std::to_string(i);
         draw_rounded_box(rt, tr, 8.0f, theme_.card_bg,
                          sel ? theme_.accent_gold : (is_hovered(tid) ? theme_.accent_teal : theme_.card_border),
                          sel ? 2.0f : 1.0f);
-        D2D1_RECT_F timg = D2D1::RectF(tr.left + 5, tr.top + 5, tr.right - 5, tr.bottom - 26);
+        RectF timg = RectF(tr.left + 5, tr.top + 5, tr.right - 5, tr.bottom - 26);
         draw_rounded_box(rt, timg, 4.0f, rgba(0x0E131B));
         if (auto tb = get_hilite_bmp(hs.stream_name, false)) {
-            D2D1_SIZE_F bs = tb->GetSize();
+            SizeF bs = tb->size();
             float s = std::min((timg.right - timg.left) / std::max(1.0f, bs.width),
                                (timg.bottom - timg.top) / std::max(1.0f, bs.height));
             float dw = bs.width * s, dh = bs.height * s;
-            D2D1_RECT_F d = D2D1::RectF(
+            RectF d = RectF(
                 timg.left + ((timg.right - timg.left) - dw) * 0.5f,
                 timg.top + ((timg.bottom - timg.top) - dh) * 0.5f,
                 timg.left + ((timg.right - timg.left) + dw) * 0.5f,
                 timg.top + ((timg.bottom - timg.top) + dh) * 0.5f);
-            rt->DrawBitmap(tb.Get(), d, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+            rt->draw_bitmap(tb.get(), d, 1.0f);
         }
-        draw_text(rt, utf8_to_wide(hs.title), fmt_ui_small_.Get(),
-                  D2D1::RectF(tr.left + 6, tr.bottom - 23, tr.right - 6, tr.bottom - 3), theme_.text_primary);
-        D2D1_RECT_F hr = D2D1::RectF(std::max(strip_clip.left, tr.left), tr.top, std::min(strip_clip.right, tr.right), tr.bottom);
+        draw_text(rt, utf8_to_wide(hs.title), fmt_ui_small_.get(),
+                  RectF(tr.left + 6, tr.bottom - 23, tr.right - 6, tr.bottom - 3), theme_.text_primary);
+        RectF hr = RectF(std::max(strip_clip.left, tr.left), tr.top, std::min(strip_clip.right, tr.right), tr.bottom);
         add_hit(collect_hits, hr, tid, [this, i]() {
             play_ui_click();
             hilite_selected_pos_ = i;
-            InvalidateRect(hwnd_, nullptr, FALSE);
+            invalidate();
         });
     }
-    rt->PopAxisAlignedClip();
+    rt->pop_clip();
 }
 
-void EncartaApp::render_motion_player(ID2D1RenderTarget* rt, float w, float h, bool collect_hits) {
-    D2D1_RECT_F full = D2D1::RectF(0, 0, w, h);
-    rt->FillRectangle(full, brush(rt, rgba(0x070A10, 0.86f)));
+void EncartaApp::render_motion_player(Canvas* rt, float w, float h, bool collect_hits) {
+    RectF full = RectF(0, 0, w, h);
+    rt->fill_rect(full, rgba(0x070A10, 0.86f));
 
     float mw = std::min(960.0f, w - 72.0f);
     float mh = std::min(740.0f, h - 64.0f);
-    D2D1_RECT_F modal = D2D1::RectF((w - mw) * 0.5f, (h - mh) * 0.5f, (w + mw) * 0.5f, (h + mh) * 0.5f);
+    RectF modal = RectF((w - mw) * 0.5f, (h - mh) * 0.5f, (w + mw) * 0.5f, (h + mh) * 0.5f);
 
     add_hit(collect_hits, full, "mp_backdrop", [this]() { close_motion_player(); });
     add_hit(collect_hits, modal, "mp_modal_eat", []() {});
@@ -5157,45 +4938,45 @@ void EncartaApp::render_motion_player(ID2D1RenderTarget* rt, float w, float h, b
 
     // Header
     std::wstring title = EncartaDatabase::cp1252_to_wide(motion_ref_.title.empty() ? motion_ref_.r_id : motion_ref_.title);
-    draw_text(rt, title, fmt_h2_.Get(), D2D1::RectF(modal.left + 22, modal.top + 14, modal.right - 290, modal.top + 44), rgba(0xFAF7F0));
+    draw_text(rt, title, fmt_h2_.get(), RectF(modal.left + 22, modal.top + 14, modal.right - 290, modal.top + 44), rgba(0xFAF7F0));
 
     // Codec + 2x Restoration Toggle Badge
-    D2D1_RECT_F cbadge = D2D1::RectF(modal.right - 282, modal.top + 14, modal.right - 56, modal.top + 40);
+    RectF cbadge = RectF(modal.right - 282, modal.top + 14, modal.right - 56, modal.top + 40);
     draw_rounded_box(rt, cbadge, 13.0f, theme_.sidebar_active, theme_.accent_teal, 1.0f);
     std::wstring clbl = motion_is_video_
         ? (remaster_2x_ ? L"Indeo 3.2  \u00B7  2x Restored" : L"Indeo 3.2  \u00B7  1x Original")
         : (remaster_2x_ ? L"Director RMMP  \u00B7  2x Restored" : L"Director RMMP  \u00B7  1x Original");
-    draw_text(rt, clbl, fmt_center_.Get(), cbadge, rgba(0xFFFFFF));
+    draw_text(rt, clbl, fmt_center_.get(), cbadge, rgba(0xFFFFFF));
     add_hit(collect_hits, cbadge, "mp_toggle_res", [this]() {
         remaster_2x_ = !remaster_2x_;
         render_current_motion_frame();
-        InvalidateRect(hwnd_, nullptr, FALSE);
+        invalidate();
     });
 
     // Close button
-    D2D1_RECT_F cls = D2D1::RectF(modal.right - 46, modal.top + 12, modal.right - 14, modal.top + 42);
+    RectF cls = RectF(modal.right - 46, modal.top + 12, modal.right - 14, modal.top + 42);
     draw_rounded_box(rt, cls, 6.0f, is_hovered("mp_close") ? theme_.accent_crimson : rgba(0x232B3A));
-    draw_text(rt, L"\u2715", fmt_center_.Get(), cls, rgba(0xFFFFFF));
+    draw_text(rt, L"\u2715", fmt_center_.get(), cls, rgba(0xFFFFFF));
     add_hit(collect_hits, cls, "mp_close", [this]() { close_motion_player(); });
 
     // Video / Animation Viewport Stage
     float footer_h = 166.0f;
-    D2D1_RECT_F stage = D2D1::RectF(modal.left + 20, modal.top + 54, modal.right - 20, modal.bottom - footer_h);
+    RectF stage = RectF(modal.left + 20, modal.top + 54, modal.right - 20, modal.bottom - footer_h);
     draw_rounded_box(rt, stage, 10.0f, motion_is_video_ ? rgba(0x090C11) : rgba(0xFFFFFF), theme_.border, 1.0f);
 
     if (motion_bmp_dirty_ && motion_frame_bgra_.valid()) {
-        motion_frame_bmp_ = create_d2d_bitmap(rt, motion_frame_bgra_);
+        motion_frame_bmp_ = rt->create_bitmap(motion_frame_bgra_);
         motion_bmp_dirty_ = false;
     }
     if (motion_frame_bmp_) {
-        D2D1_SIZE_F bs = motion_frame_bmp_->GetSize();
+        SizeF bs = motion_frame_bmp_->size();
         float sw = (stage.right - stage.left) - 16.0f;
         float sh = (stage.bottom - stage.top) - 16.0f;
         float s = std::min(sw / std::max(1.0f, bs.width), sh / std::max(1.0f, bs.height));
         float dw = bs.width * s, dh = bs.height * s;
         float ox = stage.left + ((stage.right - stage.left) - dw) * 0.5f;
         float oy = stage.top + ((stage.bottom - stage.top) - dh) * 0.5f;
-        rt->DrawBitmap(motion_frame_bmp_.Get(), D2D1::RectF(ox, oy, ox + dw, oy + dh), 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        rt->draw_bitmap(motion_frame_bmp_.get(), RectF(ox, oy, ox + dw, oy + dh), 1.0f);
     }
 
     // Transport Controls Bar
@@ -5205,14 +4986,14 @@ void EncartaApp::render_motion_player(ID2D1RenderTarget* rt, float w, float h, b
     double dur = motion_is_video_ ? avi_player_.duration_seconds() : mmm_player_.duration_seconds();
     bool has_aud = motion_is_video_ ? avi_player_.has_audio() : mmm_player_.has_audio();
 
-    D2D1_RECT_F pp = D2D1::RectF(modal.left + 20, ty, modal.left + 104, ty + 34);
+    RectF pp = RectF(modal.left + 20, ty, modal.left + 104, ty + 34);
     draw_rounded_box(rt, pp, 7.0f, is_hovered("mp_pp") ? theme_.accent_teal_hover : theme_.accent_teal);
-    draw_text(rt, motion_playing_ ? L"\u23F8 Pause" : L"\u25B6 Play", fmt_center_.Get(), pp, rgba(0xFFFFFF));
+    draw_text(rt, motion_playing_ ? L"\u23F8 Pause" : L"\u25B6 Play", fmt_center_.get(), pp, rgba(0xFFFFFF));
     add_hit(collect_hits, pp, "mp_pp", [this]() { toggle_motion_play(); });
 
-    D2D1_RECT_F rst = D2D1::RectF(pp.right + 8, ty, pp.right + 50, ty + 34);
+    RectF rst = RectF(pp.right + 8, ty, pp.right + 50, ty + 34);
     draw_rounded_box(rt, rst, 7.0f, is_hovered("mp_rst") ? theme_.chrome_elevated : rgba(0x1E2633), theme_.border, 1.0f);
-    draw_text(rt, L"\u23EE", fmt_center_.Get(), rst, rgba(0xFFFFFF));
+    draw_text(rt, L"\u23EE", fmt_center_.get(), rst, rgba(0xFFFFFF));
     add_hit(collect_hits, rst, "mp_rst", [this]() {
         seek_motion_to(0);
         if (!motion_playing_) toggle_motion_play();
@@ -5221,13 +5002,13 @@ void EncartaApp::render_motion_player(ID2D1RenderTarget* rt, float w, float h, b
     // Interactive Scrubber Bar
     float sc_l = rst.right + 16.0f;
     float sc_r = modal.right - 210.0f;
-    motion_scrubber_rect_ = D2D1::RectF(sc_l, ty + 6, sc_r, ty + 28);
-    draw_rounded_box(rt, D2D1::RectF(sc_l, ty + 13, sc_r, ty + 21), 4.0f, rgba(0x283242));
+    motion_scrubber_rect_ = RectF(sc_l, ty + 6, sc_r, ty + 28);
+    draw_rounded_box(rt, RectF(sc_l, ty + 13, sc_r, ty + 21), 4.0f, rgba(0x283242));
     float frac = (total_frames > 1) ? static_cast<float>(motion_frame_idx_) / static_cast<float>(total_frames - 1) : 0.0f;
     float knob_x = sc_l + (sc_r - sc_l) * std::clamp(frac, 0.0f, 1.0f);
-    draw_rounded_box(rt, D2D1::RectF(sc_l, ty + 13, knob_x, ty + 21), 4.0f, theme_.accent_gold);
-    rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(knob_x, ty + 17), 7.5f, 7.5f), brush(rt, rgba(0xFAF7F0)));
-    rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(knob_x, ty + 17), 7.5f, 7.5f), brush(rt, theme_.accent_gold), 2.0f);
+    draw_rounded_box(rt, RectF(sc_l, ty + 13, knob_x, ty + 21), 4.0f, theme_.accent_gold);
+    rt->fill_ellipse(Ellipse(PointF(knob_x, ty + 17), 7.5f, 7.5f), rgba(0xFAF7F0));
+    rt->draw_ellipse(Ellipse(PointF(knob_x, ty + 17), 7.5f, 7.5f), theme_.accent_gold, 2.0f);
     add_hit(collect_hits, motion_scrubber_rect_, "mp_scrub", [this, sc_l, sc_r, total_frames]() {
         if (total_frames > 1 && sc_r > sc_l) {
             float f = std::clamp((mouse_x_ - sc_l) / (sc_r - sc_l), 0.0f, 1.0f);
@@ -5240,7 +5021,7 @@ void EncartaApp::render_motion_player(ID2D1RenderTarget* rt, float w, float h, b
     std::swprintf(tc, 96, L"%s / %s  \u00B7  %zu/%zu (%.0ffps)",
                   format_mmss(motion_elapsed_sec_).c_str(), format_mmss(dur).c_str(),
                   motion_frame_idx_ + 1, total_frames, fps);
-    draw_text(rt, tc, fmt_ui_small_.Get(), D2D1::RectF(sc_r + 12, ty + 2, modal.right - 20, ty + 32), rgba(0xCBD5E1));
+    draw_text(rt, tc, fmt_ui_small_.get(), RectF(sc_r + 12, ty + 2, modal.right - 20, ty + 32), rgba(0xCBD5E1));
 
     // Caption, Credit & Audio Status
     float cy = ty + 44.0f;
@@ -5250,19 +5031,19 @@ void EncartaApp::render_motion_player(ID2D1RenderTarget* rt, float w, float h, b
             ? L"Authentic 1995 Intel Indeo 3.2 video decoded natively using IR32.DL_ VQ codebooks."
             : L"Authentic 1995 MacroMind Director RIFF RMMP animation decoded natively.";
     }
-    draw_text(rt, cap, fmt_caption_.Get(), D2D1::RectF(modal.left + 22, cy, modal.right - 168, modal.bottom - 34), rgba(0xDCE4EF));
+    draw_text(rt, cap, fmt_caption_.get(), RectF(modal.left + 22, cy, modal.right - 168, modal.bottom - 34), rgba(0xDCE4EF));
 
     std::wstring footer_meta = has_aud ? L"\U0001F50A Synchronized Audio Track" : L"Silent Motion Sequence";
     if (!motion_ref_.credit.empty()) {
         footer_meta += L"  \u00B7  Credit: " + EncartaDatabase::cp1252_to_wide(motion_ref_.credit);
     }
-    draw_text(rt, footer_meta, fmt_ui_small_.Get(),
-              D2D1::RectF(modal.left + 22, modal.bottom - 30, modal.right - 168, modal.bottom - 10), theme_.accent_gold);
+    draw_text(rt, footer_meta, fmt_ui_small_.get(),
+              RectF(modal.left + 22, modal.bottom - 30, modal.right - 168, modal.bottom - 10), theme_.accent_gold);
 
     if (motion_article_id_ != 0xFFFFFFFFu && (!has_article_ || current_article_.topic_id != motion_article_id_)) {
-        D2D1_RECT_F jbtn = D2D1::RectF(modal.right - 154, modal.bottom - 48, modal.right - 20, modal.bottom - 14);
+        RectF jbtn = RectF(modal.right - 154, modal.bottom - 48, modal.right - 20, modal.bottom - 14);
         draw_rounded_box(rt, jbtn, 7.0f, theme_.accent_teal);
-        draw_text(rt, L"Open Article", fmt_center_.Get(), jbtn, rgba(0xFFFFFF));
+        draw_text(rt, L"Open Article", fmt_center_.get(), jbtn, rgba(0xFFFFFF));
         add_hit(collect_hits, jbtn, "mp_jump_art", [this, tid = motion_article_id_]() {
             close_motion_player();
             navigate_to_article(tid, true);
@@ -5287,8 +5068,8 @@ void EncartaApp::on_mouse_move(float x, float y) {
         float vis_src_w = (timeline_mural_rect_.right - timeline_mural_rect_.left) / std::max(0.1f, mscale);
         float max_sx = std::max(0.0f, static_cast<float>(TimelineEngine::kPanoramaWidth) - vis_src_w);
         timeline_scroll_x_ = std::clamp(timeline_drag_start_scroll_ - dx_screen / std::max(0.1f, mscale), 0.0f, max_sx);
-        SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
-        InvalidateRect(hwnd_, nullptr, FALSE);
+        host_->set_cursor(platform::Cursor::SizeWE);
+        invalidate();
         return;
     }
 
@@ -5357,11 +5138,10 @@ void EncartaApp::on_mouse_move(float x, float y) {
             if (!pl.layout || pl.links.empty()) continue;
             float py = base_y + pl.y_offset;
             if (y >= py && y <= py + pl.height) {
-                BOOL trailing = FALSE, inside = FALSE;
-                DWRITE_HIT_TEST_METRICS htm{};
-                if (SUCCEEDED(pl.layout->HitTestPoint(local_x, y - py, &trailing, &inside, &htm)) && inside) {
+                gfx::TextHit htm = pl.layout->hit_test_point(local_x, y - py);
+                if (htm.inside) {
                     for (const auto& lk : pl.links) {
-                        if (htm.textPosition >= lk.start && htm.textPosition < lk.start + lk.length) {
+                        if (htm.text_position >= lk.start && htm.text_position < lk.start + lk.length) {
                             on_link = true;
                             break;
                         }
@@ -5381,11 +5161,10 @@ void EncartaApp::on_mouse_move(float x, float y) {
             if (!pl.layout || pl.links.empty()) continue;
             float py = base_y + pl.y_offset;
             if (y >= py && y <= py + pl.height) {
-                BOOL trailing = FALSE, inside = FALSE;
-                DWRITE_HIT_TEST_METRICS htm{};
-                if (SUCCEEDED(pl.layout->HitTestPoint(local_x, y - py, &trailing, &inside, &htm)) && inside) {
+                gfx::TextHit htm = pl.layout->hit_test_point(local_x, y - py);
+                if (htm.inside) {
                     for (const auto& lk : pl.links) {
-                        if (htm.textPosition >= lk.start && htm.textPosition < lk.start + lk.length) {
+                        if (htm.text_position >= lk.start && htm.text_position < lk.start + lk.length) {
                             on_link = true;
                             break;
                         }
@@ -5429,12 +5208,12 @@ void EncartaApp::on_mouse_move(float x, float y) {
     hover_is_link_ = on_link;
     if (found != hovered_id_ || atlas_hover_changed || tl_hover_changed || mm_hover_changed || m5_hover_changed) {
         hovered_id_ = found;
-        InvalidateRect(hwnd_, nullptr, FALSE);
+        invalidate();
     }
     bool is_ibeam = m5_ibeam || (found == "pin_search_box" || found == "atlas_search_box" || found == "dict_search_box" || found == "diet_search_box");
     bool hand = m5_hand || on_link || (atlas_hover_hs_ >= 0) || (timeline_hover_hs_ >= 0) || (mm_hover_hotspot_ >= 0) ||
                 (!found.empty() && found != "lb_modal_eat" && found != "mp_modal_eat" && found != "mm_q_eat" && !is_ibeam);
-    SetCursor(LoadCursorW(nullptr, hand ? IDC_HAND : (is_ibeam ? IDC_IBEAM : IDC_ARROW)));
+    host_->set_cursor(hand ? platform::Cursor::Hand : (is_ibeam ? platform::Cursor::IBeam : platform::Cursor::Arrow));
 }
 
 void EncartaApp::on_lbutton_down(float x, float y) {
@@ -5472,7 +5251,7 @@ void EncartaApp::on_lbutton_down(float x, float y) {
                     atlas_select_map(hs.zoom_map_idx);
                 } else {
                     atlas_selected_hs_ = i;
-                    InvalidateRect(hwnd_, nullptr, FALSE);
+                    invalidate();
                 }
                 return;
             }
@@ -5489,7 +5268,7 @@ void EncartaApp::on_lbutton_down(float x, float y) {
             float vis_src_w = (timeline_mural_rect_.right - timeline_mural_rect_.left) / std::max(0.1f, mscale);
             float max_sx = std::max(0.0f, static_cast<float>(TimelineEngine::kPanoramaWidth) - vis_src_w);
             timeline_scroll_x_ = std::clamp(frac * TimelineEngine::kPanoramaWidth - vis_src_w * 0.5f, 0.0f, max_sx);
-            InvalidateRect(hwnd_, nullptr, FALSE);
+            invalidate();
             return;
         }
         if (pt_in_rect(x, y, timeline_mural_rect_)) {
@@ -5497,7 +5276,7 @@ void EncartaApp::on_lbutton_down(float x, float y) {
             timeline_drag_moved_ = false;
             timeline_drag_start_x_ = x;
             timeline_drag_start_scroll_ = timeline_scroll_x_;
-            SetCapture(hwnd_);
+            host_->capture_mouse(true);
             return;
         }
         // Check inline TimelineJump hyperlink clicks inside Timeline essay!
@@ -5508,11 +5287,10 @@ void EncartaApp::on_lbutton_down(float x, float y) {
                 if (!pl.layout || pl.links.empty()) continue;
                 float py = base_y + pl.y_offset;
                 if (y >= py && y <= py + pl.height) {
-                    BOOL trailing = FALSE, inside = FALSE;
-                    DWRITE_HIT_TEST_METRICS htm{};
-                    if (SUCCEEDED(pl.layout->HitTestPoint(local_x, y - py, &trailing, &inside, &htm)) && inside) {
+                    gfx::TextHit htm = pl.layout->hit_test_point(local_x, y - py);
+                    if (htm.inside) {
                         for (const auto& lk : pl.links) {
-                            if (htm.textPosition >= lk.start && htm.textPosition < lk.start + lk.length) {
+                            if (htm.text_position >= lk.start && htm.text_position < lk.start + lk.length) {
                                 play_ui_click();
                                 navigate_to_article(lk.target_topic_id, true);
                                 return;
@@ -5550,7 +5328,7 @@ void EncartaApp::on_lbutton_down(float x, float y) {
                                 mm_dialogue_speaker_ = ch.name;
                                 mm_dialogue_text_ = ch.dialogues[r.dialogue_idx % ch.dialogues.size()];
                                 r.dialogue_idx = (r.dialogue_idx + 1) % static_cast<int>(ch.dialogues.size());
-                                InvalidateRect(hwnd_, nullptr, FALSE);
+                                invalidate();
                             }
                         }
                         return;
@@ -5563,7 +5341,7 @@ void EncartaApp::on_lbutton_down(float x, float y) {
                         mm_dialogue_text_ = std::string("You admire the medieval painting of ") +
                             MindMazeEngine::category_name(hs.param) +
                             ". Your next locked door riddle will test this subject!";
-                        InvalidateRect(hwnd_, nullptr, FALSE);
+                        invalidate();
                         return;
                     }
                 }
@@ -5582,11 +5360,10 @@ void EncartaApp::on_lbutton_down(float x, float y) {
             if (!pl.layout || pl.links.empty()) continue;
             float py = base_y + pl.y_offset;
             if (y >= py && y <= py + pl.height) {
-                BOOL trailing = FALSE, inside = FALSE;
-                DWRITE_HIT_TEST_METRICS htm{};
-                if (SUCCEEDED(pl.layout->HitTestPoint(local_x, y - py, &trailing, &inside, &htm)) && inside) {
+                gfx::TextHit htm = pl.layout->hit_test_point(local_x, y - py);
+                if (htm.inside) {
                     for (const auto& lk : pl.links) {
-                        if (htm.textPosition >= lk.start && htm.textPosition < lk.start + lk.length) {
+                        if (htm.text_position >= lk.start && htm.text_position < lk.start + lk.length) {
                             play_ui_click();
                             navigate_to_article(lk.target_topic_id, true);
                             return;
@@ -5597,14 +5374,14 @@ void EncartaApp::on_lbutton_down(float x, float y) {
             }
         }
     }
-    InvalidateRect(hwnd_, nullptr, FALSE);
+    invalidate();
 }
 
 void EncartaApp::on_lbutton_up(float x, float y) {
     if (m5_on_lbutton_up(x, y)) return;
     if (!timeline_dragging_) return;
     timeline_dragging_ = false;
-    ReleaseCapture();
+    host_->capture_mouse(false);
 
     // If user clicked (without dragging) on a TIMESHED.PLY hotspot, select & open its essay!
     if (!timeline_drag_moved_ && view_mode_ == ViewMode::Timeline && pt_in_rect(x, y, timeline_mural_rect_)) {
@@ -5618,7 +5395,7 @@ void EncartaApp::on_lbutton_up(float x, float y) {
             timeline_select_hotspot(hit, false);
         }
     }
-    InvalidateRect(hwnd_, nullptr, FALSE);
+    invalidate();
 }
 
 void EncartaApp::on_mouse_wheel(float x, float y, int delta) {
@@ -5658,7 +5435,7 @@ void EncartaApp::on_mouse_wheel(float x, float y, int delta) {
     } else if (m5_on_mouse_wheel(x, y, step)) {
         // handled in Milestone 5 views
     }
-    InvalidateRect(hwnd_, nullptr, FALSE);
+    invalidate();
 }
 
 void EncartaApp::on_char(wchar_t ch) {
@@ -5668,7 +5445,7 @@ void EncartaApp::on_char(wchar_t ch) {
             if (!atlas_search_text_.empty()) {
                 atlas_search_text_.pop_back();
                 atlas_refresh_search();
-                InvalidateRect(hwnd_, nullptr, FALSE);
+                invalidate();
             }
         } else if (ch == L'\r') {
             if (!atlas_search_results_.empty()) {
@@ -5680,7 +5457,7 @@ void EncartaApp::on_char(wchar_t ch) {
         } else if (ch >= 32 && ch != 127) {
             atlas_search_text_.push_back(ch);
             atlas_refresh_search();
-            InvalidateRect(hwnd_, nullptr, FALSE);
+            invalidate();
         }
         return;
     }
@@ -5690,7 +5467,7 @@ void EncartaApp::on_char(wchar_t ch) {
         if (!search_text_.empty()) {
             search_text_.pop_back();
             refresh_pinpointer();
-            InvalidateRect(hwnd_, nullptr, FALSE);
+            invalidate();
         }
     } else if (ch == L'\r') {
         if (!pinpointer_results_.empty()) {
@@ -5700,15 +5477,15 @@ void EncartaApp::on_char(wchar_t ch) {
     } else if (ch >= 32 && ch != 127) {
         search_text_.push_back(ch);
         refresh_pinpointer();
-        InvalidateRect(hwnd_, nullptr, FALSE);
+        invalidate();
     }
 }
 
-void EncartaApp::on_keydown(WPARAM vk) {
-    bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
-    bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
+void EncartaApp::on_keydown(uint32_t vk) {
+    bool ctrl = host_->is_key_down(key::Control);
+    bool alt = host_->is_key_down(key::Alt);
 
-    if (vk == VK_ESCAPE) {
+    if (vk == key::Escape) {
         if (motion_open_) { close_motion_player(); return; }
         if (lightbox_open_) { close_lightbox(); return; }
         if (search_focused_ || atlas_search_focused_ || dict_search_focused_ || diet_search_focused_) {
@@ -5716,15 +5493,15 @@ void EncartaApp::on_keydown(WPARAM vk) {
             atlas_search_focused_ = false;
             dict_search_focused_ = false;
             diet_search_focused_ = false;
-            InvalidateRect(hwnd_, nullptr, FALSE);
+            invalidate();
             return;
         }
     }
     if (m5_on_keydown(vk)) return;
     if (motion_open_) {
-        if (vk == VK_SPACE) { toggle_motion_play(); return; }
-        if (vk == VK_LEFT && motion_frame_idx_ > 0) { seek_motion_to(motion_frame_idx_ - 1); return; }
-        if (vk == VK_RIGHT) { seek_motion_to(motion_frame_idx_ + 1); return; }
+        if (vk == key::Space) { toggle_motion_play(); return; }
+        if (vk == key::Left && motion_frame_idx_ > 0) { seek_motion_to(motion_frame_idx_ - 1); return; }
+        if (vk == key::Right) { seek_motion_to(motion_frame_idx_ + 1); return; }
         return;
     }
     if (ctrl && vk == 'F') {
@@ -5737,21 +5514,21 @@ void EncartaApp::on_keydown(WPARAM vk) {
             atlas_search_focused_ = false;
         }
         caret_visible_ = true;
-        InvalidateRect(hwnd_, nullptr, FALSE);
+        invalidate();
         return;
     }
-    if (alt && vk == VK_LEFT)  { navigate_back(); return; }
-    if (alt && vk == VK_RIGHT) { navigate_forward(); return; }
+    if (alt && vk == key::Left)  { navigate_back(); return; }
+    if (alt && vk == key::Right) { navigate_forward(); return; }
 
     // Arrow keys spin the 3D Globe on Atlas Level-1 maps!
     if (!search_focused_ && !atlas_search_focused_ && view_mode_ == ViewMode::Atlas && db_.atlas().is_open()) {
         if (const AtlasMap* cm = db_.atlas().get_map(atlas_map_idx_)) {
             if (cm->level == 1) {
-                if (vk == VK_UP && cm->compass_n > 0)    { play_ui_click(); atlas_select_map(cm->compass_n); return; }
-                if (vk == VK_DOWN && cm->compass_s > 0)  { play_ui_click(); atlas_select_map(cm->compass_s); return; }
-                if (vk == VK_LEFT && cm->compass_w > 0)  { play_ui_click(); atlas_select_map(cm->compass_w); return; }
-                if (vk == VK_RIGHT && cm->compass_e > 0) { play_ui_click(); atlas_select_map(cm->compass_e); return; }
-            } else if (vk == VK_BACK && cm->parent_idx > 0) {
+                if (vk == key::Up && cm->compass_n > 0)    { play_ui_click(); atlas_select_map(cm->compass_n); return; }
+                if (vk == key::Down && cm->compass_s > 0)  { play_ui_click(); atlas_select_map(cm->compass_s); return; }
+                if (vk == key::Left && cm->compass_w > 0)  { play_ui_click(); atlas_select_map(cm->compass_w); return; }
+                if (vk == key::Right && cm->compass_e > 0) { play_ui_click(); atlas_select_map(cm->compass_e); return; }
+            } else if (vk == key::Back && cm->parent_idx > 0) {
                 play_ui_click();
                 atlas_select_map(cm->parent_idx);
                 return;
@@ -5761,20 +5538,20 @@ void EncartaApp::on_keydown(WPARAM vk) {
 
     // Arrow keys smoothly pan the 15,840-pixel Timeline panorama!
     if (!search_focused_ && !atlas_search_focused_ && view_mode_ == ViewMode::Timeline) {
-        if (vk == VK_LEFT)  { timeline_scroll_x_ = std::max(0.0f, timeline_scroll_x_ - 360.0f); InvalidateRect(hwnd_, nullptr, FALSE); return; }
-        if (vk == VK_RIGHT) { timeline_scroll_x_ += 360.0f; InvalidateRect(hwnd_, nullptr, FALSE); return; }
-        if (vk == VK_PRIOR) { timeline_scroll_x_ = std::max(0.0f, timeline_scroll_x_ - 900.0f); InvalidateRect(hwnd_, nullptr, FALSE); return; }
-        if (vk == VK_NEXT)  { timeline_scroll_x_ += 900.0f; InvalidateRect(hwnd_, nullptr, FALSE); return; }
+        if (vk == key::Left)  { timeline_scroll_x_ = std::max(0.0f, timeline_scroll_x_ - 360.0f); invalidate(); return; }
+        if (vk == key::Right) { timeline_scroll_x_ += 360.0f; invalidate(); return; }
+        if (vk == key::PageUp) { timeline_scroll_x_ = std::max(0.0f, timeline_scroll_x_ - 900.0f); invalidate(); return; }
+        if (vk == key::PageDown)  { timeline_scroll_x_ += 900.0f; invalidate(); return; }
     }
 
     // MindMaze keyboard controls (Arrows/WASD move through castle doors; 1-4 answer trivia!)
     if (!search_focused_ && !atlas_search_focused_ && view_mode_ == ViewMode::MindMaze) {
         if (mm_phase_ == MindMazePhase::Exploring) {
             const auto& r = mm_grid_[mm_room_y_ * MindMazeEngine::kGridSize + mm_room_x_];
-            if (vk == VK_UP || vk == 'W')    { mm_try_move(0, -1, r.is_tower); return; }
-            if (vk == VK_DOWN || vk == 'S')  { mm_try_move(0,  1, false); return; }
-            if (vk == VK_LEFT || vk == 'A')  { mm_try_move(-1, 0, false); return; }
-            if (vk == VK_RIGHT || vk == 'D') { mm_try_move(1,  0, false); return; }
+            if (vk == key::Up || vk == 'W')    { mm_try_move(0, -1, r.is_tower); return; }
+            if (vk == key::Down || vk == 'S')  { mm_try_move(0,  1, false); return; }
+            if (vk == key::Left || vk == 'A')  { mm_try_move(-1, 0, false); return; }
+            if (vk == key::Right || vk == 'D') { mm_try_move(1,  0, false); return; }
             if (vk == 'M')                   { mm_strike_match(); return; }
         } else if (mm_phase_ == MindMazePhase::Question) {
             if (!mm_q_solved_ && !mm_q_failed_out_) {
@@ -5782,7 +5559,7 @@ void EncartaApp::on_keydown(WPARAM vk) {
                 if (vk == '2' || vk == 'B') { mm_submit_answer(1); return; }
                 if (vk == '3' || vk == 'C') { mm_submit_answer(2); return; }
                 if (vk == '4' || vk == 'D') { mm_submit_answer(3); return; }
-            } else if (vk == VK_RETURN || vk == VK_SPACE) {
+            } else if (vk == key::Return || vk == key::Space) {
                 mm_finish_question_and_move();
                 return;
             }
@@ -5790,128 +5567,55 @@ void EncartaApp::on_keydown(WPARAM vk) {
     }
 
     if (!search_focused_ && view_mode_ == ViewMode::Highlights && !hilite_indices_.empty()) {
-        if (vk == VK_LEFT) {
+        if (vk == key::Left) {
             hilite_selected_pos_ = (hilite_selected_pos_ == 0) ? (hilite_indices_.size() - 1) : (hilite_selected_pos_ - 1);
-            InvalidateRect(hwnd_, nullptr, FALSE);
+            invalidate();
             return;
         }
-        if (vk == VK_RIGHT) {
+        if (vk == key::Right) {
             hilite_selected_pos_ = (hilite_selected_pos_ + 1) % hilite_indices_.size();
-            InvalidateRect(hwnd_, nullptr, FALSE);
+            invalidate();
             return;
         }
     }
 
     if (!search_focused_ && view_mode_ == ViewMode::Article) {
-        if (vk == VK_NEXT)  { article_scroll_ += 340.0f; InvalidateRect(hwnd_, nullptr, FALSE); }
-        if (vk == VK_PRIOR) { article_scroll_ = std::max(0.0f, article_scroll_ - 340.0f); InvalidateRect(hwnd_, nullptr, FALSE); }
-        if (vk == VK_HOME)  { article_scroll_ = 0.0f; InvalidateRect(hwnd_, nullptr, FALSE); }
+        if (vk == key::PageDown)  { article_scroll_ += 340.0f; invalidate(); }
+        if (vk == key::PageUp) { article_scroll_ = std::max(0.0f, article_scroll_ - 340.0f); invalidate(); }
+        if (vk == key::Home)  { article_scroll_ = 0.0f; invalidate(); }
     }
 }
 
-LRESULT CALLBACK EncartaApp::wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    EncartaApp* self = nullptr;
-    if (msg == WM_NCCREATE) {
-        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
-        self = static_cast<EncartaApp*>(cs->lpCreateParams);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
-        self->hwnd_ = hwnd;
-    } else {
-        self = reinterpret_cast<EncartaApp*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
-    }
-    return self ? self->handle_msg(msg, wp, lp) : DefWindowProcW(hwnd, msg, wp, lp);
+void EncartaApp::on_dpi_changed() {
+    last_body_width_ = 0.0f;
+    invalidate();
 }
 
-LRESULT EncartaApp::handle_msg(UINT msg, WPARAM wp, LPARAM lp) {
-    switch (msg) {
-        case WM_PAINT: {
-            PAINTSTRUCT ps{};
-            BeginPaint(hwnd_, &ps);
-            paint();
-            EndPaint(hwnd_, &ps);
-            return 0;
+void EncartaApp::on_wake() {
+    invalidate();
+}
+
+void EncartaApp::on_timer(int id) {
+    if (id == kTimerMotion) {
+        if (motion_open_ && motion_playing_) tick_motion_player();
+        if (!motion_open_ && !lightbox_open_ && view_mode_ == ViewMode::InterActivities &&
+            ia_app_ == InteractApp::Orbit && orb_running_) {
+            ia_orbit_tick();
         }
-        case WM_SIZE: {
-            UINT w = LOWORD(lp);
-            UINT h = HIWORD(lp);
-            if (hwnd_rt_ && w > 0 && h > 0) {
-                hwnd_rt_->Resize(D2D1::SizeU(w, h));
-            }
-            InvalidateRect(hwnd_, nullptr, FALSE);
-            return 0;
-        }
-        case WM_DPICHANGED: {
-            dpi_ = static_cast<float>(HIWORD(wp));
-            auto* prc = reinterpret_cast<RECT*>(lp);
-            SetWindowPos(hwnd_, nullptr, prc->left, prc->top,
-                         prc->right - prc->left, prc->bottom - prc->top,
-                         SWP_NOZORDER | SWP_NOACTIVATE);
-            if (hwnd_rt_) hwnd_rt_->SetDpi(dpi_, dpi_);
-            last_body_width_ = 0.0f;
-            InvalidateRect(hwnd_, nullptr, FALSE);
-            return 0;
-        }
-        case WM_MOUSEMOVE: {
-            float x = GET_X_LPARAM(lp) * 96.0f / dpi_;
-            float y = GET_Y_LPARAM(lp) * 96.0f / dpi_;
-            on_mouse_move(x, y);
-            return 0;
-        }
-        case WM_LBUTTONDOWN: {
-            SetFocus(hwnd_);
-            float x = GET_X_LPARAM(lp) * 96.0f / dpi_;
-            float y = GET_Y_LPARAM(lp) * 96.0f / dpi_;
-            on_lbutton_down(x, y);
-            return 0;
-        }
-        case WM_LBUTTONUP: {
-            float x = GET_X_LPARAM(lp) * 96.0f / dpi_;
-            float y = GET_Y_LPARAM(lp) * 96.0f / dpi_;
-            on_lbutton_up(x, y);
-            return 0;
-        }
-        case WM_MOUSEWHEEL: {
-            POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-            ScreenToClient(hwnd_, &pt);
-            on_mouse_wheel(pt.x * 96.0f / dpi_, pt.y * 96.0f / dpi_, GET_WHEEL_DELTA_WPARAM(wp));
-            return 0;
-        }
-        case WM_CHAR:
-            on_char(static_cast<wchar_t>(wp));
-            return 0;
-        case WM_KEYDOWN:
-            on_keydown(wp);
-            return 0;
-        case WM_SETCURSOR:
-            if (LOWORD(lp) == HTCLIENT) return TRUE;
-            break;
-        case WM_APP_MEDIA_READY:
-            InvalidateRect(hwnd_, nullptr, FALSE);
-            return 0;
-        case WM_TIMER:
-            if (wp == kTimerMotion) {
-                if (motion_open_ && motion_playing_) tick_motion_player();
-                if (!motion_open_ && !lightbox_open_ && view_mode_ == ViewMode::InterActivities &&
-                    ia_app_ == InteractApp::Orbit && orb_running_) {
-                    ia_orbit_tick();
-                }
-            } else if (wp == kTimerAudio) {
-                mm_tick_timer();
-                if (audio_.is_playing()) InvalidateRect(hwnd_, nullptr, FALSE);
-            } else if (wp == kTimerCaret && (search_focused_ || atlas_search_focused_ || dict_search_focused_ || diet_search_focused_)) {
-                caret_visible_ = !caret_visible_;
-                InvalidateRect(hwnd_, nullptr, FALSE);
-            }
-            return 0;
-        case WM_DESTROY:
-            KillTimer(hwnd_, kTimerAudio);
-            KillTimer(hwnd_, kTimerCaret);
-            KillTimer(hwnd_, kTimerMotion);
-            audio_.stop();
-            PostQuitMessage(0);
-            return 0;
+    } else if (id == kTimerAudio) {
+        mm_tick_timer();
+        if (audio_.is_playing()) invalidate();
+    } else if (id == kTimerCaret && (search_focused_ || atlas_search_focused_ || dict_search_focused_ || diet_search_focused_)) {
+        caret_visible_ = !caret_visible_;
+        invalidate();
     }
-    return DefWindowProcW(hwnd_, msg, wp, lp);
+}
+
+void EncartaApp::on_close() {
+    host_->kill_timer(kTimerAudio);
+    host_->kill_timer(kTimerCaret);
+    host_->kill_timer(kTimerMotion);
+    audio_.stop();
 }
 
 } // namespace encarta::ui

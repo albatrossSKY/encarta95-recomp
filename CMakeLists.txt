@@ -76,6 +76,8 @@ add_executable(encarta95 WIN32
     src/main.cpp
     src/ui/app.cpp
     src/ui/m5_views.cpp
+    src/gfx/d2d/d2d_canvas.cpp
+    src/platform/win32/win32_host.cpp
 )
 
 target_link_libraries(encarta95 PRIVATE
